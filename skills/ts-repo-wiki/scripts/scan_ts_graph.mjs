@@ -519,6 +519,20 @@ function tryCandidateBase(candidateBase, allFilesSet) {
 }
 
 export function createImportResolver(targetRoot, allFilesSet, tsInstance = null) {
+  // Package config loaders can expand symlinks and Windows 8.3 names. Git and
+  // the file index use the caller's spelling of the repository root instead.
+  const physicalRoot = fs.realpathSync.native(targetRoot);
+  function resolveMappedFile(base, spec) {
+    const candidate = path.resolve(base, spec);
+    if (physicalRoot !== targetRoot) {
+      const rel = path.relative(physicalRoot, candidate);
+      if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)) {
+        return tryCandidateBase(path.resolve(targetRoot, rel), allFilesSet);
+      }
+    }
+    return tryCandidateBase(candidate, allFilesSet);
+  }
+
   const workspaceRules = discoverWorkspacePackages(targetRoot);
   const aliasScopes = [{ scopeDir: targetRoot, scope: parseTsconfigScope(targetRoot, tsInstance, workspaceRules) }];
 
@@ -567,7 +581,7 @@ export function createImportResolver(targetRoot, allFilesSet, tsInstance = null)
       }
       for (const target of rule.targets) {
         const mapped = rule.exact ? target.raw : target.raw.replace('*', () => captured);
-        const hit = tryCandidateBase(path.resolve(target.resolveBaseDir, mapped), allFilesSet);
+        const hit = resolveMappedFile(target.resolveBaseDir, mapped);
         if (hit) return hit;
       }
       // A blocked or missing explicit export must not fall through to a wider wildcard.
@@ -575,13 +589,7 @@ export function createImportResolver(targetRoot, allFilesSet, tsInstance = null)
     }
 
     // 3. baseUrl bare imports
-    if (baseUrlDir) {
-      const candidateBase = path.resolve(baseUrlDir, spec);
-      const hit = tryCandidateBase(candidateBase, allFilesSet);
-      if (hit) return hit;
-    }
-
-    return null;
+    return baseUrlDir ? resolveMappedFile(baseUrlDir, spec) : null;
   };
 }
 

@@ -683,8 +683,12 @@ for (const compiler of [null, ts]) {
   const engine = compiler ? `TypeScript ${compiler.version}` : 'fallback';
 
   test(`${engine}: inherited paths, package configs and workspace export maps`, () => {
-    const root = makeTempDir();
+    const tmp = makeTempDir();
+    const root = path.join(tmp, 'linked');
     try {
+      const source = path.join(tmp, 'source');
+      fs.mkdirSync(source);
+      fs.symlinkSync(source, root, process.platform === 'win32' ? 'junction' : 'dir');
       writeFiles(root, {
         'node_modules/@company/config/package.json': '{"name":"@company/config"}',
         'node_modules/@company/config/react.json': JSON.stringify({
@@ -711,6 +715,7 @@ for (const compiler of [null, ts]) {
       const main = path.join(root, 'src/main.ts');
       const inherited = createImportResolver(root, files, compiler);
       assert.equal(inherited(main, '@old'), path.join(root, 'src/old.ts'));
+      assert.equal(inherited(main, 'src/old'), path.join(root, 'src/old.ts'));
       writeFiles(root, {
         'tsconfig.json': JSON.stringify({
           extends: '@company/config/react.json', compilerOptions: { paths: { '@new': ['src/new.ts'] } }
@@ -725,7 +730,7 @@ for (const compiler of [null, ts]) {
       assert.equal(resolve(main, '@acme/ui/icons/private'), null);
       assert.equal(resolve(main, '@acme/ui/private'), null);
     } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
