@@ -28,7 +28,7 @@ const ROOT_ONLY_IGNORE_DIRS = new Set([
   'build', 'out', 'public', 'tmp', 'temp', 'runs'
 ]);
 
-const CODE_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.jsx', '.vue']);
+const CODE_EXTS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.vue']);
 const TEST_FILE_RE = /\.(test|spec|stories|e2e)\.[cm]?[tj]sx?$|__tests__|__mocks__/i;
 const VARIANT_PROP_RE = /^(variant|variants|size|intent|tone|color|theme|mode|kind|type|status|appearance|shape|layout|align|placement|asChild|render\w+|slot\w*|icon\w*|footer|header|extra)$/i;
 const REACT_FC_TYPE_RE = /^(?:React\.)?(?:FC|FunctionComponent|VFC|ComponentType|ForwardRefExoticComponent|NamedExoticComponent)$/;
@@ -162,80 +162,76 @@ export function parseJsonc(raw, tsInstance = null, filePath = 'tsconfig.json') {
   return JSON.parse(stripped);
 }
 
-function readTsconfigMerged(configPath, tsInstance = null, visited = new Set()) {
-  const absConfig = path.resolve(configPath);
-  if (visited.has(absConfig) || !fs.existsSync(absConfig)) {
-    return { baseUrlDir: null, pathEntries: [], hasExplicitPaths: false, references: [] };
+function resolveExtendedConfig(configFile, spec) {
+  const req = createRequire(configFile);
+  if (spec.startsWith('.') || path.isAbsolute(spec)) {
+    const candidate = path.resolve(path.dirname(configFile), spec);
+    return [candidate, `${candidate}.json`, path.join(candidate, 'tsconfig.json')]
+      .find(p => fs.statSync(p, { throwIfNoEntry: false })?.isFile());
   }
-  visited.add(absConfig);
+  // A shared config package may specify a tsconfig entry instead of a JS main.
+  for (const name of [`${spec}/package.json`, spec, `${spec}.json`, `${spec}/tsconfig.json`]) {
+    try {
+      const file = req.resolve(name);
+      if (name === `${spec}/package.json`) {
+        const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const config = path.resolve(path.dirname(file), pkg.tsconfig || 'tsconfig.json');
+        if (fs.existsSync(config)) return config;
+      } else if (file.endsWith('.json')) return file;
+    } catch { /* Try the next config location. */ }
+  }
+}
 
-  let parsed = null;
+function readTsconfigMerged(configPath, ts, stack = new Set()) {
+  const file = path.resolve(configPath);
+  const dir = path.dirname(file);
+  if (stack.has(file)) return {};
+  if (ts?.getParsedCommandLineOfConfigFile) {
+    const parsed = ts.getParsedCommandLineOfConfigFile(file, {}, {
+      ...ts.sys,
+      // Only compiler options are needed. File discovery is Git-aware below.
+      readDirectory: () => [],
+      onUnRecoverableConfigFileDiagnostic: () => {}
+    });
+    if (!parsed) return {};
+    const { baseUrl, paths, pathsBasePath } = parsed.options;
+    return {
+      baseUrlDir: baseUrl, paths, pathsDir: pathsBasePath || dir,
+      references: parsed.projectReferences?.map(ref => ref.path)
+    };
+  }
+
+  let config;
   try {
-    if (tsInstance && typeof tsInstance.readConfigFile === 'function') {
-      const res = tsInstance.readConfigFile(absConfig, p => fs.readFileSync(p, 'utf8'));
-      if (!res.error && res.config && typeof res.config === 'object') {
-        parsed = res.config;
-      }
-    }
-    if (!parsed) {
-      parsed = parseJsonc(fs.readFileSync(absConfig, 'utf8'), tsInstance, absConfig);
-    }
+    config = parseJsonc(fs.readFileSync(file, 'utf8'));
   } catch {
-    return { baseUrlDir: null, pathEntries: [], hasExplicitPaths: false, references: [] };
+    return {};
   }
-
-  const configDir = path.dirname(absConfig);
-  let mergedBaseUrlDir = null;
-  const mergedPathsMap = new Map(); // pattern -> { targets, resolveBaseDir }
-
-  // Follow relative `extends` (string or string[])
-  const extendsList = Array.isArray(parsed?.extends)
-    ? parsed.extends
-    : (typeof parsed?.extends === 'string' ? [parsed.extends] : []);
-  for (const extSpec of extendsList) {
-    if (typeof extSpec !== 'string' || !extSpec.startsWith('.')) continue;
-    const candidate = path.resolve(configDir, extSpec);
-    const parentFile = fs.existsSync(candidate) && fs.statSync(candidate).isFile()
-      ? candidate
-      : (fs.existsSync(candidate + '.json') ? candidate + '.json' : null);
-    if (!parentFile) continue;
-    const parentRes = readTsconfigMerged(parentFile, tsInstance, visited);
-    if (parentRes.baseUrlDir) mergedBaseUrlDir = parentRes.baseUrlDir;
-    for (const entry of parentRes.pathEntries) {
-      mergedPathsMap.set(entry.pattern, entry);
+  stack.add(file);
+  const result = {};
+  for (const spec of [config?.extends].flat()) {
+    if (typeof spec !== 'string' || !spec) continue;
+    const parent = resolveExtendedConfig(file, spec);
+    if (!parent) continue;
+    const inherited = readTsconfigMerged(parent, null, stack);
+    if (inherited.baseUrlDir) result.baseUrlDir = inherited.baseUrlDir;
+    if (inherited.paths) {
+      result.paths = inherited.paths;
+      result.pathsDir = inherited.pathsDir;
     }
   }
-
-  const co = parsed?.compilerOptions || {};
-  if (typeof co.baseUrl === 'string' && co.baseUrl.trim()) {
-    mergedBaseUrlDir = path.resolve(configDir, co.baseUrl);
+  stack.delete(file);
+  const options = config?.compilerOptions;
+  if (typeof options?.baseUrl === 'string') result.baseUrlDir = path.resolve(dir, options.baseUrl);
+  // `paths` is one compiler option, not a dictionary merged key by key.
+  if (options?.paths && typeof options.paths === 'object') {
+    result.paths = options.paths;
+    result.pathsDir = dir;
   }
-
-  const pathsBaseDir = typeof co.baseUrl === 'string' && co.baseUrl.trim()
-    ? path.resolve(configDir, co.baseUrl)
-    : (mergedBaseUrlDir || configDir);
-
-  if (co.paths && typeof co.paths === 'object') {
-    for (const [pattern, targets] of Object.entries(co.paths)) {
-      if (!Array.isArray(targets) || targets.length === 0) continue;
-      mergedPathsMap.set(pattern, {
-        pattern,
-        targets: targets.map(String),
-        resolveBaseDir: pathsBaseDir
-      });
-    }
+  if (Array.isArray(config?.references)) {
+    result.references = config.references.map(ref => ref?.path).filter(p => typeof p === 'string');
   }
-
-  const references = Array.isArray(parsed?.references)
-    ? parsed.references.map(r => r?.path).filter(p => typeof p === 'string')
-    : [];
-
-  return {
-    baseUrlDir: mergedBaseUrlDir,
-    pathEntries: [...mergedPathsMap.values()],
-    hasExplicitPaths: mergedPathsMap.size > 0,
-    references
-  };
+  return result;
 }
 
 function makeAliasRule(pattern, targets, resolveBaseDir) {
@@ -322,12 +318,21 @@ function discoverWorkspacePackages(rootDir) {
       const pkgName = pkg?.name;
       if (typeof pkgName !== 'string' || !pkgName.trim()) continue;
 
-      const rootTargets = [];
-      if (pkg.exports && typeof pkg.exports === 'object' && pkg.exports['.']) {
-        rootTargets.push(...extractPkgImportTargets(pkg.exports['.']));
-      } else if (typeof pkg.exports === 'string') {
-        rootTargets.push(pkg.exports);
+      if (pkg.exports != null) {
+        const entries = typeof pkg.exports === 'object' && Object.keys(pkg.exports).some(key => key.startsWith('.'))
+          ? Object.entries(pkg.exports)
+          : [['.', pkg.exports]];
+        for (const [key, value] of entries) {
+          if (key !== '.' && !key.startsWith('./')) continue;
+          const targets = extractPkgImportTargets(value);
+          if (key === '.' && value != null) targets.push('./src/index', './index');
+          const rule = makeAliasRule(pkgName + key.slice(1), targets, pkgDir);
+          rule.packageExport = true;
+          rules.push(rule);
+        }
+        continue;
       }
+      const rootTargets = [];
       if (typeof pkg.module === 'string') rootTargets.push(pkg.module);
       if (typeof pkg.main === 'string') rootTargets.push(pkg.main);
       rootTargets.push('./src/index', './index');
@@ -345,29 +350,26 @@ export function parseTsconfigScope(scopeDir, tsInstance = null, workspaceRules =
   let baseUrlDir = null;
   let hasExplicitPaths = false;
 
+  function addPaths(config) {
+    if (!baseUrlDir && config.baseUrlDir) baseUrlDir = config.baseUrlDir;
+    if (!config.paths) return;
+    hasExplicitPaths = true;
+    for (const [pattern, targets] of Object.entries(config.paths)) {
+      if (!Array.isArray(targets)) continue;
+      rules.push(makeAliasRule(pattern, targets.filter(t => typeof t === 'string'), config.baseUrlDir || config.pathsDir));
+    }
+  }
+
   const tsconfigPath = path.join(scopeDir, 'tsconfig.json');
   if (fs.existsSync(tsconfigPath)) {
-    const visited = new Set();
-    const res = readTsconfigMerged(tsconfigPath, tsInstance, visited);
-    baseUrlDir = res.baseUrlDir;
-    hasExplicitPaths = res.hasExplicitPaths;
-    for (const entry of res.pathEntries) {
-      rules.push(makeAliasRule(entry.pattern, entry.targets, entry.resolveBaseDir));
-    }
-    // Support solution-style tsconfig.json referencing tsconfig.app.json etc.
-    if (!hasExplicitPaths && res.references.length > 0) {
-      for (const refPath of res.references) {
-        const candidate = path.resolve(scopeDir, refPath);
-        const refFile = fs.existsSync(candidate) && fs.statSync(candidate).isFile()
-          ? candidate
-          : (fs.existsSync(path.join(candidate, 'tsconfig.json')) ? path.join(candidate, 'tsconfig.json') : null);
-        if (!refFile) continue;
-        const refRes = readTsconfigMerged(refFile, tsInstance, visited);
-        if (!baseUrlDir && refRes.baseUrlDir) baseUrlDir = refRes.baseUrlDir;
-        for (const entry of refRes.pathEntries) {
-          rules.push(makeAliasRule(entry.pattern, entry.targets, entry.resolveBaseDir));
-          hasExplicitPaths = true;
-        }
+    const config = readTsconfigMerged(tsconfigPath, tsInstance);
+    addPaths(config);
+    if (!hasExplicitPaths) {
+      for (const ref of config.references || []) {
+        const candidate = path.resolve(scopeDir, ref);
+        const refFile = fs.statSync(candidate, { throwIfNoEntry: false })?.isDirectory()
+          ? path.join(candidate, 'tsconfig.json') : candidate;
+        if (fs.existsSync(refFile)) addPaths(readTsconfigMerged(refFile, tsInstance));
       }
     }
   }
@@ -435,7 +437,7 @@ function collectFilesWalk(rootDir, dir = rootDir, acc = []) {
           continue;
         }
       }
-      if (entry.name.endsWith('.d.ts')) continue;
+      if (/\.d\.[cm]?ts$/.test(entry.name)) continue;
       const ext = path.extname(entry.name);
       if (CODE_EXTS.has(ext) && !TEST_FILE_RE.test(relPosix)) {
         acc.push(full);
@@ -465,7 +467,7 @@ export function collectFilesGitAware(rootDir) {
       );
       const files = [];
       for (const rel of out.split('\0')) {
-        if (!rel || rel.endsWith('.d.ts')) continue;
+        if (!rel || /\.d\.[cm]?ts$/.test(rel)) continue;
         const relPosix = rel.replace(/\\/g, '/');
         if (isIgnoredPath(relPosix)) continue;
         const ext = path.extname(relPosix);
@@ -502,14 +504,16 @@ function tryCandidateBase(candidateBase, allFilesSet) {
     tryPaths.push(stem + '.ts', stem + '.tsx', stem + '.mts', stem + '.cts', stem + '.jsx');
   }
 
-  tryPaths.push(
-    candidateBase,
-    ...['.ts', '.tsx', '.mts', '.cts', '.jsx', '.vue'].map(ext => candidateBase + ext),
-    ...['index.ts', 'index.tsx', 'index.mts', 'index.cts', 'index.jsx', 'index.vue'].map(idx => path.join(candidateBase, idx))
-  );
-
   for (const p of tryPaths) {
     if (allFilesSet.has(p)) return p;
+  }
+  if (allFilesSet.has(candidateBase)) return candidateBase;
+  for (const ext of CODE_EXTS) {
+    if (allFilesSet.has(candidateBase + ext)) return candidateBase + ext;
+  }
+  const index = path.join(candidateBase, 'index');
+  for (const ext of CODE_EXTS) {
+    if (allFilesSet.has(index + ext)) return index + ext;
   }
   return null;
 }
@@ -553,30 +557,21 @@ export function createImportResolver(targetRoot, allFilesSet, tsInstance = null)
 
     // 2. Alias rules (exact first, then longest prefix+suffix first, multiple targets supported)
     for (const rule of rules) {
+      let captured = '';
       if (rule.exact) {
         if (spec !== rule.pattern) continue;
-        for (const target of rule.targets) {
-          const candidateBase = path.resolve(target.resolveBaseDir, target.raw);
-          const hit = tryCandidateBase(candidateBase, allFilesSet);
-          if (hit) return hit;
-        }
       } else {
-        if (
-          spec.startsWith(rule.prefix) &&
-          spec.endsWith(rule.suffix) &&
-          spec.length >= rule.prefix.length + rule.suffix.length
-        ) {
-          const captured = spec.slice(rule.prefix.length, spec.length - rule.suffix.length);
-          for (const target of rule.targets) {
-            const mapped = target.raw.includes('*')
-              ? target.raw.replace('*', captured)
-              : path.join(target.raw, captured);
-            const candidateBase = path.resolve(target.resolveBaseDir, mapped);
-            const hit = tryCandidateBase(candidateBase, allFilesSet);
-            if (hit) return hit;
-          }
-        }
+        if (!spec.startsWith(rule.prefix) || !spec.endsWith(rule.suffix) ||
+            spec.length < rule.prefix.length + rule.suffix.length) continue;
+        captured = spec.slice(rule.prefix.length, spec.length - rule.suffix.length);
       }
+      for (const target of rule.targets) {
+        const mapped = rule.exact ? target.raw : target.raw.replace('*', () => captured);
+        const hit = tryCandidateBase(path.resolve(target.resolveBaseDir, mapped), allFilesSet);
+        if (hit) return hit;
+      }
+      // A blocked or missing explicit export must not fall through to a wider wildcard.
+      if (rule.packageExport) return null;
     }
 
     // 3. baseUrl bare imports
@@ -674,9 +669,9 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
   const ext = path.extname(absPath);
   const vueInfo = ext === '.vue' ? extractVueScriptInfo(rawContent) : null;
   const content = vueInfo ? vueInfo.code : rawContent;
-  const scriptKind = (ext === '.tsx' || ext === '.jsx' || vueInfo?.isTsx)
-    ? ts.ScriptKind.TSX
-    : ts.ScriptKind.TS;
+  const scriptKind = ext === '.tsx' || vueInfo?.isTsx ? ts.ScriptKind.TSX
+    : ext === '.jsx' ? ts.ScriptKind.JSX
+    : /^\.[cm]?js$/.test(ext) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
   const sf = ts.createSourceFile(absPath, content, ts.ScriptTarget.Latest, false, scriptKind);
 
   const allImports = new Set();
@@ -690,6 +685,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
   const hooks = [];
   const exportsList = [];
   const exportedSymbols = new Set();
+  const localExports = new Map(); // exported name -> local component name
 
   function hasModifier(node, kind) {
     return Boolean(node.modifiers?.some(m => m.kind === kind));
@@ -830,6 +826,13 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
 
   // Scan entire AST for dynamic import('...') and require('...')
   function scanDynamicImports(node) {
+    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+      const spec = node.argument.literal.text;
+      let qualifier = node.qualifier;
+      while (qualifier && ts.isQualifiedName(qualifier)) qualifier = qualifier.left;
+      recordImportSpec(spec, true);
+      importBindings.push({ spec, isTypeOnly: true, names: qualifier ? [qualifier.text] : '*' });
+    }
     if (ts.isCallExpression(node) && node.arguments.length >= 1 && ts.isStringLiteral(node.arguments[0])) {
       const isDynImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
       const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
@@ -855,12 +858,11 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
       }
       let isTypeOnly = Boolean(ic.isTypeOnly);
       const runtimeNames = [];
-      const allNames = [];
+      const typeNames = [];
       let isNamespace = false;
 
       if (ic.name) {
-        allNames.push('default');
-        if (!ic.isTypeOnly) runtimeNames.push('default');
+        (ic.isTypeOnly ? typeNames : runtimeNames).push('default');
       }
       if (ic.namedBindings) {
         if (ts.isNamespaceImport(ic.namedBindings)) {
@@ -869,8 +871,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
           const els = ic.namedBindings.elements;
           for (const el of els) {
             const importedName = (el.propertyName || el.name).text;
-            allNames.push(importedName);
-            if (!ic.isTypeOnly && !el.isTypeOnly) runtimeNames.push(importedName);
+            (ic.isTypeOnly || el.isTypeOnly ? typeNames : runtimeNames).push(importedName);
           }
           if (!ic.name && els.length > 0 && els.every(el => el.isTypeOnly)) {
             isTypeOnly = true;
@@ -879,23 +880,21 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
       }
 
       recordImportSpec(spec, isTypeOnly);
-      importBindings.push({
-        spec,
-        isTypeOnly,
-        names: isNamespace ? '*' : (isTypeOnly ? allNames : runtimeNames)
-      });
+      if (isNamespace || !isTypeOnly) {
+        importBindings.push({ spec, isTypeOnly, names: isNamespace ? '*' : runtimeNames });
+      }
+      if (typeNames.length) importBindings.push({ spec, isTypeOnly: true, names: typeNames });
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       const spec = node.moduleSpecifier.text;
       let isTypeOnly = Boolean(node.isTypeOnly);
       if (node.exportClause && ts.isNamedExports(node.exportClause)) {
         const els = node.exportClause.elements;
         if (els.length > 0 && els.every(el => el.isTypeOnly)) isTypeOnly = true;
-        const named = els
-          .filter(el => isTypeOnly || !el.isTypeOnly)
-          .map(el => ({
-            exported: el.name.text,
-            local: (el.propertyName || el.name).text
-          }));
+        const named = els.map(el => ({
+          isTypeOnly: isTypeOnly || el.isTypeOnly,
+          exported: el.name.text,
+          local: (el.propertyName || el.name).text
+        }));
         for (const n of named) exportedSymbols.add(n.exported);
         recordImportSpec(spec, isTypeOnly);
         reExports.push({ spec, isTypeOnly, isStar: false, namespaceAs: null, named });
@@ -1117,18 +1116,16 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
         if (rawTypeDefs.has(candidate)) {
           const res = resolveTypeProps(candidate);
           for (const p of res.props) addVueProp(p);
+          for (const ref of res.cvaRefs) {
+            for (const vp of cvaVariants.get(ref) || []) addVueProp(vp);
+          }
           break;
         }
       }
     }
-    // Attach any cva/tv variants used in Vue SFC
-    for (const [, vProps] of cvaVariants) {
-      for (const vp of vProps) addVueProp(vp);
-    }
-
     components.push({ name: compName, props });
     exportedSymbols.add('default');
-    exportedSymbols.add(compName);
+    localExports.set('default', compName);
   }
 
   function inspectComponentCall(callNode) {
@@ -1177,7 +1174,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
 
       if (isExp) {
         exportedSymbols.add(isDef ? 'default' : name);
-        if (node.name) exportedSymbols.add(name);
+        if (isDef) localExports.set('default', name);
       }
 
       const isComponent = (/^[A-Z]/.test(name) || isDef) && (containsJsxOrCreateElement(node) || hasReactReturnType(node));
@@ -1198,7 +1195,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
 
       if (isExp) {
         exportedSymbols.add(isDef ? 'default' : name);
-        if (node.name) exportedSymbols.add(name);
+        if (isDef) localExports.set('default', name);
       }
 
       let isReactClassComp = false;
@@ -1289,12 +1286,14 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
       const expr = node.expression;
       if (ts.isIdentifier(expr)) {
         const defName = expr.text;
+        localExports.set('default', defName);
         if (localComponentCandidates.has(defName) && !components.some(c => c.name === defName)) {
           components.push(localComponentCandidates.get(defName));
         }
       } else if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
         if (containsJsxOrCreateElement(expr) || hasReactReturnType(expr)) {
           const compName = deriveDefaultComponentName(absPath);
+          localExports.set('default', compName);
           if (!components.some(c => c.name === compName)) {
             components.push({
               name: compName,
@@ -1307,6 +1306,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
         const firstArg = expr.arguments[0];
         if (firstArg && ts.isIdentifier(firstArg) && localComponentCandidates.has(firstArg.text)) {
           const candidate = localComponentCandidates.get(firstArg.text);
+          localExports.set('default', candidate.name);
           if (!components.some(c => c.name === candidate.name)) {
             components.push(candidate);
           }
@@ -1314,6 +1314,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
           const { isWrapper, fnArg, explicitPropsType } = inspectComponentCall(expr);
           if (isWrapper) {
             const compName = deriveDefaultComponentName(absPath);
+            localExports.set('default', compName);
             if (!components.some(c => c.name === compName)) {
               components.push({
                 name: compName,
@@ -1328,6 +1329,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
         const orig = (el.propertyName || el.name).text;
         const exportedName = el.name.text;
         exportedSymbols.add(exportedName);
+        localExports.set(exportedName, orig);
         if (localComponentCandidates.has(orig) && !components.some(c => c.name === orig)) {
           components.push(localComponentCandidates.get(orig));
         } else if (/^use[A-Z0-9]/.test(exportedName)) {
@@ -1345,6 +1347,7 @@ export function analyzeFileWithTS(absPath, rawContent, ts) {
     typeOnlyImports: [...typeOnlyImports],
     importBindings,
     reExports,
+    localExports,
     exportedSymbols: [...exportedSymbols],
     components,
     hooks,
@@ -1469,6 +1472,7 @@ export function analyzeFileFallback(absPath, rawContent) {
   const importBindings = [];
   const reExports = [];
   const exportedSymbols = new Set();
+  const localExports = new Map();
 
   function recordSpec(spec, isTypeOnly) {
     if (!spec) return;
@@ -1494,8 +1498,9 @@ export function analyzeFileFallback(absPath, rawContent) {
     const spec = m[3];
     let isTypeOnly = isStmtType;
     let names = [];
+    const typeNames = [];
 
-    if (/^\*\s+as\s+/.test(clause)) {
+    if (/(?:^|,\s*)\*\s+as\s+/.test(clause)) {
       names = '*';
     } else {
       const braceMatch = clause.match(/\{([^}]*)\}/);
@@ -1508,12 +1513,13 @@ export function analyzeFileFallback(absPath, rawContent) {
           isTypeOnly = true;
         }
         for (const p of parsed) {
-          if (isTypeOnly || !p.isType) names.push(p.local);
+          (isTypeOnly || !p.isType ? names : typeNames).push(p.local);
         }
       }
     }
     recordSpec(spec, isTypeOnly);
     importBindings.push({ spec, isTypeOnly, names });
+    if (typeNames.length) importBindings.push({ spec, isTypeOnly: true, names: typeNames });
   }
 
   // Re-exports: export [type] { ... } from '...'
@@ -1522,9 +1528,9 @@ export function analyzeFileFallback(absPath, rawContent) {
     const parsed = parseNamedListFallback(m[2]);
     const spec = m[3];
     const isTypeOnly = isStmtType || (parsed.length > 0 && parsed.every(p => p.isType));
-    const named = parsed
-      .filter(p => isTypeOnly || !p.isType)
-      .map(p => ({ exported: p.exported, local: p.local }));
+    const named = parsed.map(p => ({
+      exported: p.exported, local: p.local, isTypeOnly: isTypeOnly || p.isType
+    }));
     for (const n of named) exportedSymbols.add(n.exported);
     recordSpec(spec, isTypeOnly);
     reExports.push({ spec, isTypeOnly, isStar: false, namespaceAs: null, named });
@@ -1541,15 +1547,26 @@ export function analyzeFileFallback(absPath, rawContent) {
   }
 
   // Dynamic import('...') & require('...')
-  for (const m of content.matchAll(/\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-    recordSpec(m[1], false);
-    importBindings.push({ spec: m[1], isTypeOnly: false, names: '*' });
+  for (const m of content.matchAll(/\b(import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    const spec = m[2];
+    // Distinguish TS type aliases and annotations from runtime import calls.
+    const prefix = content.slice(Math.max(0, m.index - 512), m.index);
+    const isTypeOnly = m[1] === 'import' && (
+      /\btype\s+[\w$]+(?:\s*<[^;=]*>)?\s*=\s*(?:typeof\s+)?$/.test(prefix) ||
+      /(?:\b(?:const|let|var)\s+[\w$]+|[,(]\s*[\w$]+\??|\))\s*:\s*(?:typeof\s+)?$/.test(prefix) ||
+      /\b(?:interface\s+[\w$]+|type\s+[\w$]+\s*=)\s*\{[^{}]*:\s*(?:typeof\s+)?$/.test(prefix) ||
+      /\b(?:as|satisfies)\s+(?:typeof\s+)?$/.test(prefix)
+    );
+    const qualifier = isTypeOnly && content.slice(m.index + m[0].length).match(/^\s*\.\s*([\w$]+)/);
+    recordSpec(spec, isTypeOnly);
+    importBindings.push({ spec, isTypeOnly, names: qualifier ? [qualifier[1]] : '*' });
   }
 
   // Extract interface & type blocks (supports single-line, indented, extends)
   const rawTypeDefs = new Map(); // name -> { ownProps, extendsNames }
   for (const m of content.matchAll(/(?:^|[;\n])\s*(?:export\s+)?interface\s+([A-Za-z0-9_$]+)(?:\s*<[^>]*>)?(?:\s+extends\s+([^{]+))?\s*\{/g)) {
     const name = m[1];
+    if (/\bexport\b/.test(m[0])) exportedSymbols.add(name);
     const extendsRaw = m[2] || '';
     const openIdx = m.index + m[0].length - 1;
     const block = extractBalancedBlock(content, openIdx, '{', '}');
@@ -1563,6 +1580,7 @@ export function analyzeFileFallback(absPath, rawContent) {
   }
   for (const m of content.matchAll(/(?:^|[;\n])\s*(?:export\s+)?type\s+([A-Za-z0-9_$]+)(?:\s*<[^>]*>)?\s*=\s*([^{;\n]*)\{/g)) {
     const name = m[1];
+    if (/\bexport\b/.test(m[0])) exportedSymbols.add(name);
     const prefix = m[2] || '';
     const openIdx = m.index + m[0].length - 1;
     const block = extractBalancedBlock(content, openIdx, '{', '}');
@@ -1630,7 +1648,7 @@ export function analyzeFileFallback(absPath, rawContent) {
     }
     components.push({ name: compName, props });
     exportedSymbols.add('default');
-    exportedSymbols.add(compName);
+    localExports.set('default', compName);
   }
 
   // Exported functions (including anonymous export default function(...))
@@ -1639,7 +1657,7 @@ export function analyzeFileFallback(absPath, rawContent) {
     const name = m[2] || (isDef ? deriveDefaultComponentName(absPath) : null);
     if (!name) continue;
     exportedSymbols.add(isDef ? 'default' : name);
-    if (m[2]) exportedSymbols.add(m[2]);
+    if (isDef) localExports.set('default', name);
 
     const parenIdx = m.index + m[0].length - 1;
     const paramsBlock = extractBalancedBlock(content, parenIdx, '(', ')');
@@ -1727,6 +1745,7 @@ export function analyzeFileFallback(absPath, rawContent) {
     typeOnlyImports: [...typeOnlyImports],
     importBindings,
     reExports,
+    localExports,
     exportedSymbols: [...exportedSymbols],
     components,
     hooks,
@@ -1785,7 +1804,8 @@ export function scanRepository(targetRootInput, options = {}) {
 
   // Pass A: parse all files and resolve direct imports/re-exports
   const fileRecords = {};
-  const fileMeta = {}; // rel -> { importBindings, reExports, exportedSymbols }
+  const fileMeta = {};
+  const starParents = new Map();
   const directImportedBySets = {}; // targetRel -> Set<callerRel>
 
   for (const absFile of allFiles) {
@@ -1800,84 +1820,77 @@ export function scanRepository(targetRootInput, options = {}) {
     const parsed = ts ? analyzeFileWithTS(absFile, raw, ts) : analyzeFileFallback(absFile, raw);
     const depsSet = new Set();
     const runtimeDepsSet = new Set();
-    const typeOnlyDepsSet = new Set();
-
-    const resolvedBindings = [];
-    for (const b of parsed.importBindings) {
-      const targetAbs = resolveImport(absFile, b.spec);
-      if (targetAbs && targetAbs !== absFile) {
-        const targetRel = toRel(targetAbs);
-        depsSet.add(targetRel);
-        if (b.isTypeOnly) {
-          if (!runtimeDepsSet.has(targetRel)) typeOnlyDepsSet.add(targetRel);
-        } else {
-          runtimeDepsSet.add(targetRel);
-          typeOnlyDepsSet.delete(targetRel);
-        }
-        if (!directImportedBySets[targetRel]) directImportedBySets[targetRel] = new Set();
-        directImportedBySets[targetRel].add(rel);
-        resolvedBindings.push({ targetRel, isTypeOnly: b.isTypeOnly, names: b.names });
-      }
-    }
-
-    const resolvedReExports = [];
-    for (const re of parsed.reExports) {
-      const targetAbs = resolveImport(absFile, re.spec);
-      if (targetAbs && targetAbs !== absFile) {
-        const targetRel = toRel(targetAbs);
-        depsSet.add(targetRel);
-        if (re.isTypeOnly) {
-          if (!runtimeDepsSet.has(targetRel)) typeOnlyDepsSet.add(targetRel);
-        } else {
-          runtimeDepsSet.add(targetRel);
-          typeOnlyDepsSet.delete(targetRel);
-        }
-        if (!directImportedBySets[targetRel]) directImportedBySets[targetRel] = new Set();
-        directImportedBySets[targetRel].add(rel);
-        resolvedReExports.push({
-          targetRel,
-          isTypeOnly: re.isTypeOnly,
-          isStar: re.isStar,
-          namespaceAs: re.namespaceAs,
-          named: re.named
-        });
-      }
-    }
-
-    // Ensure any import specifier not captured via bindings/reExports is still resolved
+    const runtimeSpecs = new Set(parsed.runtimeImports);
+    const targets = new Map();
     for (const spec of parsed.imports) {
-      const targetAbs = resolveImport(absFile, spec);
-      if (targetAbs && targetAbs !== absFile) {
-        const targetRel = toRel(targetAbs);
-        depsSet.add(targetRel);
-        if (parsed.runtimeImports.includes(spec)) {
-          runtimeDepsSet.add(targetRel);
-          typeOnlyDepsSet.delete(targetRel);
-        } else if (!runtimeDepsSet.has(targetRel)) {
-          typeOnlyDepsSet.add(targetRel);
-        }
-        if (!directImportedBySets[targetRel]) directImportedBySets[targetRel] = new Set();
-        directImportedBySets[targetRel].add(rel);
-      }
+      const abs = resolveImport(absFile, spec);
+      if (!abs || abs === absFile) continue;
+      const target = toRel(abs);
+      targets.set(spec, target);
+      depsSet.add(target);
+      if (runtimeSpecs.has(spec)) runtimeDepsSet.add(target);
+      (directImportedBySets[target] ??= new Set()).add(rel);
     }
 
     fileRecords[rel] = {
       deps: [...depsSet],
       runtimeDeps: [...runtimeDepsSet],
-      typeOnlyDeps: [...typeOnlyDepsSet],
+      typeOnlyDeps: [...depsSet].filter(dep => !runtimeDepsSet.has(dep)),
       components: parsed.components,
       hooks: [...new Set(parsed.hooks)],
       exports: [...new Set(parsed.exports)]
     };
 
+    const routes = new Map();
+    for (const name of parsed.exportedSymbols) routes.set(name, []);
+    for (const re of parsed.reExports) {
+      const target = targets.get(re.spec);
+      if (!target) continue;
+      if (re.isStar) {
+        if (!starParents.has(target)) starParents.set(target, []);
+        starParents.get(target).push({ rel, isTypeOnly: re.isTypeOnly });
+      } else if (re.namespaceAs) {
+        routes.get(re.namespaceAs).push({ target, name: '*', isTypeOnly: re.isTypeOnly });
+      } else {
+        for (const item of re.named) {
+          routes.get(item.exported).push({ target, name: item.local, isTypeOnly: item.isTypeOnly });
+        }
+      }
+    }
+    const components = new Map();
+    for (const component of parsed.components) {
+      component.fanIn = 0;
+      components.set(component.name, component);
+    }
     fileMeta[rel] = {
-      importBindings: resolvedBindings,
-      reExports: resolvedReExports,
-      exportedSymbols: new Set(parsed.exportedSymbols)
+      targets, routes, components, localExports: parsed.localExports,
+      importBindings: parsed.importBindings,
+      explicit: new Set(parsed.exportedSymbols)
     };
   }
 
-  // Pass B: Propagate fan-in through barrel re-exports (`export { X } from './X'` / `export * from './X'`)
+  // Propagate each visible (module, symbol) once, even in cyclic or diamond barrels.
+  // Explicit exports shadow star exports; default never passes through `export *`.
+  const visible = [];
+  for (const rel of starParents.keys()) {
+    if (!fileMeta[rel]) continue;
+    for (const name of fileMeta[rel].explicit) {
+      if (name !== 'default') visible.push({ rel, name });
+    }
+  }
+  for (const { rel, name } of visible) {
+    for (const parent of starParents.get(rel)) {
+      const { explicit, routes } = fileMeta[parent.rel];
+      if (explicit.has(name)) continue;
+      if (!routes.has(name)) {
+        routes.set(name, []);
+        if (starParents.has(parent.rel)) visible.push({ rel: parent.rel, name });
+      }
+      routes.get(name).push({ target: rel, name, isTypeOnly: parent.isTypeOnly });
+    }
+  }
+
+  // Pass B: credit the consumer, not the re-export statement, at every hop.
   const importedBySets = {}; // targetRel -> Set<effectiveCallerRel>
 
   function addEffectiveCaller(targetRel, callerRel) {
@@ -1886,101 +1899,44 @@ export function scanRepository(targetRootInput, options = {}) {
     importedBySets[targetRel].add(callerRel);
   }
 
-  function moduleExportsSymbol(modRel, sym, visited = new Set()) {
-    if (visited.has(modRel) || !fileMeta[modRel]) return false;
-    visited.add(modRel);
-    const meta = fileMeta[modRel];
-    if (meta.exportedSymbols.has(sym)) return true;
-    for (const re of meta.reExports) {
-      if (re.namespaceAs === sym) return true;
-      for (const n of re.named) {
-        if (n.exported === sym) return true;
-      }
-      if (re.isStar && moduleExportsSymbol(re.targetRel, sym, visited)) return true;
+  for (const [caller, meta] of Object.entries(fileMeta)) {
+    if (!meta.importBindings.length) continue;
+    const work = [];
+    const visited = new Map();
+    const usedComponents = new Set();
+    function enqueue(target, name, isTypeOnly) {
+      if (!visited.has(target)) visited.set(target, new Set());
+      const seen = visited.get(target);
+      const key = (isTypeOnly ? 'type:' : 'value:') + name;
+      if (seen.has(key)) return;
+      seen.add(key);
+      work.push({ target, name, isTypeOnly });
     }
-    return false;
-  }
-
-  function resolveBarrelTargets(modRel, requestedNames, visited = new Set()) {
-    if (visited.has(modRel) || !fileMeta[modRel]) return [];
-    visited.add(modRel);
-    const meta = fileMeta[modRel];
-    if (meta.reExports.length === 0) return [modRel];
-
-    const targets = new Set();
-
-    if (requestedNames === '*') {
-      if (fileRecords[modRel]?.components.length > 0 || fileRecords[modRel]?.hooks.length > 0 || fileRecords[modRel]?.exports.length > 0) {
-        targets.add(modRel);
-      }
-      for (const re of meta.reExports) {
-        for (const t of resolveBarrelTargets(re.targetRel, '*', new Set(visited))) {
-          targets.add(t);
-        }
-      }
-      return targets.size > 0 ? [...targets] : [modRel];
+    for (const binding of meta.importBindings) {
+      const target = meta.targets.get(binding.spec);
+      if (!target) continue;
+      addEffectiveCaller(target, caller); // Includes side-effect imports.
+      if (binding.names === '*') enqueue(target, '*', binding.isTypeOnly);
+      else for (const name of binding.names) enqueue(target, name, binding.isTypeOnly);
     }
-
-    if (!Array.isArray(requestedNames) || requestedNames.length === 0) {
-      return [modRel];
-    }
-
-    for (const sym of requestedNames) {
-      let matched = false;
-      for (const re of meta.reExports) {
-        if (re.namespaceAs === sym) {
-          matched = true;
-          for (const t of resolveBarrelTargets(re.targetRel, '*', new Set(visited))) {
-            targets.add(t);
-          }
-          continue;
-        }
-        const namedHit = re.named.find(n => n.exported === sym);
-        if (namedHit) {
-          matched = true;
-          for (const t of resolveBarrelTargets(re.targetRel, [namedHit.local], new Set(visited))) {
-            targets.add(t);
-          }
-        }
-      }
-      if (matched) continue;
-
-      if (meta.exportedSymbols.has(sym)) {
-        targets.add(modRel);
+    while (work.length) {
+      const { target, name, isTypeOnly } = work.pop();
+      const next = fileMeta[target];
+      if (!next) continue;
+      addEffectiveCaller(target, caller);
+      if (name === '*') {
+        for (const exported of next.routes.keys()) enqueue(target, exported, isTypeOnly);
         continue;
       }
-
-      // Check `export * from '...'` targets
-      let starHit = false;
-      for (const re of meta.reExports) {
-        if (re.isStar && moduleExportsSymbol(re.targetRel, sym)) {
-          starHit = true;
-          for (const t of resolveBarrelTargets(re.targetRel, [sym], new Set(visited))) {
-            targets.add(t);
-          }
-        }
+      const routes = next.routes.get(name);
+      if (!routes) continue;
+      if (!routes.length && !isTypeOnly && target !== caller) {
+        const component = next.components.get(next.localExports.get(name) ?? name);
+        if (component) usedComponents.add(component);
       }
-      if (!starHit) {
-        targets.add(modRel);
-      }
+      for (const route of routes) enqueue(route.target, route.name, isTypeOnly || route.isTypeOnly);
     }
-
-    return [...targets];
-  }
-
-  for (const [callerRel, meta] of Object.entries(fileMeta)) {
-    for (const binding of meta.importBindings) {
-      // Credit direct target (e.g. barrel itself is depended upon by callerRel)
-      addEffectiveCaller(binding.targetRel, callerRel);
-
-      // If target is a barrel, also credit underlying re-exported modules (deduplicated via Set)
-      if (fileMeta[binding.targetRel]?.reExports.length > 0) {
-        const underlying = resolveBarrelTargets(binding.targetRel, binding.names);
-        for (const targetRel of underlying) {
-          addEffectiveCaller(targetRel, callerRel);
-        }
-      }
-    }
+    for (const component of usedComponents) component.fanIn++;
   }
 
   const importedBy = {};
@@ -2043,7 +1999,7 @@ export function scanRepository(targetRootInput, options = {}) {
       const oText = otherProps.length > 0
         ? otherProps.slice(0, 6).map(p => formatMdCode(`${p.name}${p.optional ? '?' : ''}`)).join(', ') + (otherProps.length > 6 ? ` (+${otherProps.length - 6})` : '')
         : '—';
-      compRows.push({ name: comp.name, rel, fanIn, vText, oText });
+      compRows.push({ name: comp.name, rel, fanIn: comp.fanIn, vText, oText });
     }
     if (rec.hooks.length > 0) {
       hookRows.push({ rel, fanIn, hooks: rec.hooks });
@@ -2252,10 +2208,8 @@ export function scanRepository(targetRootInput, options = {}) {
 
 // CLI entrypoint
 const isMain = (() => {
-  if (!process.argv[1]) return false;
-  const a = path.resolve(process.argv[1]);
-  const b = path.resolve(fileURLToPath(import.meta.url));
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (!process.argv[1] || !fs.existsSync(process.argv[1])) return false;
+  return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
 })();
 
 if (isMain) {

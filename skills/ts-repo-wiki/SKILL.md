@@ -111,6 +111,7 @@ node "<resolved-skill-dir>/scripts/scan_ts_graph.mjs" "<项目根目录绝对路
 ## 跨平台检索与影响面分析技巧（Windows / macOS / Linux 通用）
 
 - **查可复用组件或变体**：优先直接使用 Agent 内置文件搜索/读取工具查阅 `.agents/wiki/_generated/COMPONENT_INDEX.md`（无需依赖平台专属 Shell 命令）。
+- **区分引用口径**：组件的 `fanIn` 按导入该符号的文件数去重，不计纯类型引用；命名空间或动态导入按所有可见导出估算。文件的 `importedBy` 包含经多层转导出的使用方（含类型依赖），`directImportedBy` 则保留直接导入或转导出该文件的模块。降级解析为启发式识别，关键影响面需与实际代码核对。
 - **查改某文件会影响谁（Blast Radius）**：跨平台统一使用内置读文件工具或 Node.js 单行命令（在 Windows PowerShell / macOS / Linux 行为完全一致）：
   ```bash
   node -e "const g = JSON.parse(require('fs').readFileSync('.agents/wiki/_generated/graph.json','utf8')); console.log((g.importedBy['src/components/Button.tsx'] || []).join('\n'));"

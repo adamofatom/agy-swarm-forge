@@ -620,11 +620,10 @@ test('find_gold_repos: no fish subshell or typo secret var, clean arg parsing, c
 // 6. package.json, CI & POSIX shell wrappers
 // ============================================================================
 
-test('package.json has zero npm dependencies, Node >= 18 engine, and shell scripts use LF + python3 fallback', () => {
+test('package.json has zero npm runtime dependencies, Node >= 18 engine, and shell scripts use LF + python3 fallback', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.dependencies, undefined);
-  assert.equal(pkg.devDependencies, undefined);
   assert.match(pkg.engines?.node || '', />=18/);
   assert.match(pkg.scripts?.test || '', /node --test/);
 

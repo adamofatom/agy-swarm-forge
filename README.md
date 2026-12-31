@@ -183,6 +183,8 @@ npx skills add MICAHFANG/agy-swarm-forge
 
 The repository uses Node.js's built-in test runner with **zero npm runtime dependencies** (requires **Node.js >= 18**):
 
+Run `npm ci` before testing to install the development-only TypeScript compiler. The scanner tests exercise both the compiler and the dependency-free fallback.
+
 ```bash
 # Run the full test suite
 npm test

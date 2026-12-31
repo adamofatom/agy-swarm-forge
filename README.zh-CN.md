@@ -183,6 +183,8 @@ npx skills add MICAHFANG/agy-swarm-forge
 
 本仓库使用 Node.js 内置测试运行器，**零 npm 运行时依赖**（需 **Node.js >= 18**）：
 
+测试前运行 `npm ci` 安装仅供开发使用的 TypeScript 编译器。扫描器测试同时覆盖真实编译器与无依赖降级解析器。
+
 ```bash
 # 运行完整测试套件
 npm test

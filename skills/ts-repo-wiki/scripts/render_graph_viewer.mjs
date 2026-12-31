@@ -651,8 +651,8 @@ function renderComponents() {
   const q = searchQuery.toLowerCase();
   const items = [];
   for (const [rel, rec] of Object.entries(DATA.files)) {
-    const fanIn = DATA.importedBy[rel]?.length || 0;
     for (const c of (rec.components || [])) {
+      const fanIn = c.fanIn ?? 0;
       const visibleProps = (c.props || []).filter(p => p.name !== '$type');
       const hay = (c.name + ' ' + rel + ' ' + visibleProps.map(p => p.name + ' ' + p.type).join(' ')).toLowerCase();
       if (!q || hay.includes(q)) items.push({ name: c.name, rel, fanIn, props: visibleProps });

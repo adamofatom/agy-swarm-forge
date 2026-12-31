@@ -24,6 +24,9 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
 
+      - name: Install test compiler
+        run: npm ci --ignore-scripts
+
       - name: Syntax check all ESM scripts
         run: npm run check
 

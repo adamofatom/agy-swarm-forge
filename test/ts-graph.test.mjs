@@ -6,11 +6,11 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 import {
   stripJsonCommentsAndTrailingCommas,
   parseJsonc,
-  parseTsconfigScope,
   createImportResolver,
   isIgnoredPath,
   collectFilesGitAware,
@@ -81,7 +81,7 @@ test('tsconfig extends, baseUrl, longest-prefix-first, exact-alias boundary, mul
         }
       }`,
       'tsconfig.json': `{
-        // Extends relative base and overrides/adds paths
+        // Extends relative base but replaces its paths option.
         "extends": "./tsconfig.base.json",
         "compilerOptions": {
           "paths": {
@@ -126,8 +126,8 @@ test('tsconfig extends, baseUrl, longest-prefix-first, exact-alias boundary, mul
     assert.equal(resolveImport(fromApp, '@ui/Button'), path.join(tmp, 'src', 'ui-primary', 'Button.tsx'));
     assert.equal(resolveImport(fromApp, '@ui/Badge'), path.join(tmp, 'src', 'ui-fallback', 'Badge.tsx'));
 
-    // Exact alias boundary check: @utils resolves, @utils-extra/foo does NOT match @utils
-    assert.equal(resolveImport(fromApp, '@utils'), path.join(tmp, 'src', 'utils', 'index.ts'));
+    // `paths` in the child completely replaces the parent's aliases.
+    assert.equal(resolveImport(fromApp, '@utils'), null);
     assert.equal(resolveImport(fromApp, '@utils-extra/foo'), null);
 
     // Wildcard alias from tsconfig.json
@@ -411,6 +411,7 @@ test('render_graph_viewer blocks </script > XSS, escapes <title> and innerHTML, 
         deps: ['src/b/index.ts'],
         components: [{
           name: 'Alert<Evil>',
+          fanIn: 0,
           props: [
             { name: '$type', optional: false, type: 'synthetic' },
             { name: 'mode', optional: true, type: '"dark" | "light"' },
@@ -551,6 +552,7 @@ test('render_graph_viewer blocks </script > XSS, escapes <title> and innerHTML, 
   // Switch to L3 Components view
   tabBtns[2].onclick();
   const compHtml = elements.get('canvas').innerHTML;
+  assert.match(compHtml, /复用 0 次/, 'file-level callers must not inflate component fan-in');
   assert.ok(!compHtml.includes('<img src=x'), 'XSS payload must be escaped in L3');
   assert.ok(compHtml.includes('Alert&lt;Evil&gt;'), 'component name must be escaped in L3');
   assert.ok(!compHtml.includes('$type'), 'synthetic $type must be filtered out in L3');
@@ -580,7 +582,9 @@ export function Main() { return <Tag tone="info" />; }
 `
     });
 
-    const stdout = execFileSync(process.execPath, [SCAN_SCRIPT, tmp], { encoding: 'utf8' });
+    const linked = path.join(tmp, 'linked-scripts');
+    fs.symlinkSync(path.dirname(SCAN_SCRIPT), linked, process.platform === 'win32' ? 'junction' : 'dir');
+    const stdout = execFileSync(process.execPath, [path.join(linked, path.basename(SCAN_SCRIPT)), tmp], { encoding: 'utf8' });
     const summary = JSON.parse(stdout.trim());
     assert.equal(summary.ok, true);
     assert.equal(summary.scannedFiles, 2);
@@ -633,169 +637,18 @@ test('loadTypeScript discovers typescript inside services/* and libs/* monorepo 
   }
 });
 
-test('analyzeFileWithTS scopes cva variants per component, rejects .tsx constants/helpers, handles React.FC/extends/forward types/import type/Vue defineProps', () => {
-  // Minimal deterministic mock of the TypeScript AST compiler API used by analyzeFileWithTS
-  const K = {
-    ExportKeyword: 1, DefaultKeyword: 2, ExtendsKeyword: 3, ImportKeyword: 4,
-    ImportDeclaration: 10, ExportDeclaration: 11, InterfaceDeclaration: 12,
-    TypeAliasDeclaration: 13, VariableStatement: 14, FunctionDeclaration: 15,
-    ClassDeclaration: 16, EnumDeclaration: 17, ExportAssignment: 18,
-    StringLiteral: 20, Identifier: 21, CallExpression: 22, ObjectLiteralExpression: 23,
-    PropertyAssignment: 24, PropertySignature: 25, TypeLiteral: 26,
-    IntersectionType: 27, TypeReference: 28, TypeQuery: 29, ParenthesizedType: 30,
-    ArrowFunction: 31, FunctionExpression: 32, JsxElement: 33, JsxSelfClosingElement: 34,
-    JsxFragment: 35, NamedImports: 36, NamespaceImport: 37, NamedExports: 38,
-    NamespaceExport: 39, ArrayLiteralExpression: 40
-  };
-  const node = (kind, extra = {}, children = []) => ({
-    kind,
-    _children: children,
-    getText() { return extra._text ?? extra.text ?? ''; },
-    ...extra
-  });
-  const id = text => node(K.Identifier, { text, _text: text });
-  const str = text => node(K.StringLiteral, { text, _text: `'${text}'` });
-  const propSig = (name, typeText, optional = false) =>
-    node(K.PropertySignature, { name: id(name), questionToken: optional ? {} : null, type: node(0, { _text: typeText }) });
-
-  let currentStatements = [];
-  const mockTs = {
-    ScriptTarget: { Latest: 99 },
-    ScriptKind: { TS: 3, TSX: 4 },
-    SyntaxKind: K,
-    createSourceFile() {
-      return {
-        _children: currentStatements,
-        forEachChild(cb) { for (const s of currentStatements) cb(s); }
-      };
-    },
-    forEachChild(n, cb) {
-      if (!n) return;
-      for (const c of n._children || []) cb(c);
-    },
-    isImportDeclaration: n => n?.kind === K.ImportDeclaration,
-    isExportDeclaration: n => n?.kind === K.ExportDeclaration,
-    isInterfaceDeclaration: n => n?.kind === K.InterfaceDeclaration,
-    isTypeAliasDeclaration: n => n?.kind === K.TypeAliasDeclaration,
-    isVariableStatement: n => n?.kind === K.VariableStatement,
-    isFunctionDeclaration: n => n?.kind === K.FunctionDeclaration,
-    isClassDeclaration: n => n?.kind === K.ClassDeclaration,
-    isEnumDeclaration: n => n?.kind === K.EnumDeclaration,
-    isExportAssignment: n => n?.kind === K.ExportAssignment,
-    isStringLiteral: n => n?.kind === K.StringLiteral,
-    isIdentifier: n => n?.kind === K.Identifier,
-    isCallExpression: n => n?.kind === K.CallExpression,
-    isObjectLiteralExpression: n => n?.kind === K.ObjectLiteralExpression,
-    isPropertyAssignment: n => n?.kind === K.PropertyAssignment,
-    isPropertySignature: n => n?.kind === K.PropertySignature,
-    isTypeLiteralNode: n => n?.kind === K.TypeLiteral,
-    isIntersectionTypeNode: n => n?.kind === K.IntersectionType,
-    isTypeReferenceNode: n => n?.kind === K.TypeReference,
-    isTypeQueryNode: n => n?.kind === K.TypeQuery,
-    isParenthesizedTypeNode: n => n?.kind === K.ParenthesizedType,
-    isArrowFunction: n => n?.kind === K.ArrowFunction,
-    isFunctionExpression: n => n?.kind === K.FunctionExpression,
-    isJsxElement: n => n?.kind === K.JsxElement,
-    isJsxSelfClosingElement: n => n?.kind === K.JsxSelfClosingElement,
-    isJsxFragment: n => n?.kind === K.JsxFragment,
-    isNamedImports: n => n?.kind === K.NamedImports,
-    isNamespaceImport: n => n?.kind === K.NamespaceImport,
-    isNamedExports: n => n?.kind === K.NamedExports,
-    isNamespaceExport: n => n?.kind === K.NamespaceExport,
-    isArrayLiteralExpression: n => n?.kind === K.ArrayLiteralExpression
-  };
-
-  // Build synthetic .tsx AST:
-  // - import type { T } from './types'
-  // - import { helper } from './helper'
-  // - type ForwardProps = BaseProps & { label: string }
-  // - interface BaseProps { id: string }
-  // - const buttonVariants = cva('btn', { variants: { intent: { primary: '', danger: '' } } })
-  // - export const API_URL = 'https://api.example.com' (must NOT be a component!)
-  // - export function PlainHelper() { return 1; } (must NOT be a component!)
-  // - export function Button(props: ForwardProps) { buttonVariants(); return <button />; } (gets buttonVariants + ForwardProps + BaseProps)
-  // - export const Badge: React.FC<{ count: number }> = () => <span /> (must NOT receive buttonVariants!)
-  const cvaObj = node(K.ObjectLiteralExpression, {
-    properties: [
-      node(K.PropertyAssignment, {
-        name: id('variants'),
-        initializer: node(K.ObjectLiteralExpression, {
-          properties: [
-            node(K.PropertyAssignment, {
-              name: id('intent'),
-              initializer: node(K.ObjectLiteralExpression, {
-                properties: [
-                  node(K.PropertyAssignment, { name: id('primary') }),
-                  node(K.PropertyAssignment, { name: id('danger') })
-                ]
-              })
-            })
-          ]
-        })
-      })
-    ]
-  });
-
-  currentStatements = [
-    node(K.ImportDeclaration, {
-      moduleSpecifier: str('./types'),
-      importClause: { isTypeOnly: true, namedBindings: node(K.NamedImports, { elements: [{ name: id('T'), isTypeOnly: false }] }) }
-    }),
-    node(K.ImportDeclaration, {
-      moduleSpecifier: str('./helper'),
-      importClause: { isTypeOnly: false, namedBindings: node(K.NamedImports, { elements: [{ name: id('helper'), isTypeOnly: false }] }) }
-    }),
-    node(K.TypeAliasDeclaration, {
-      name: id('ForwardProps'),
-      type: node(K.IntersectionType, {
-        types: [
-          node(K.TypeReference, { typeName: id('BaseProps') }),
-          node(K.TypeLiteral, { members: [propSig('label', 'string')] })
-        ]
-      })
-    }),
-    node(K.InterfaceDeclaration, {
-      name: id('BaseProps'),
-      members: [propSig('id', 'string')]
-    }),
-    node(K.VariableStatement, {
-      declarationList: {
-        declarations: [{
-          name: id('buttonVariants'),
-          initializer: node(K.CallExpression, { expression: id('cva'), arguments: [str('btn'), cvaObj] })
-        }]
-      }
-    }),
-    node(K.VariableStatement, {
-      modifiers: [{ kind: K.ExportKeyword }],
-      declarationList: { declarations: [{ name: id('API_URL'), initializer: str('https://api.example.com') }] }
-    }),
-    node(K.FunctionDeclaration, {
-      modifiers: [{ kind: K.ExportKeyword }],
-      name: id('PlainHelper'),
-      parameters: []
-    }),
-    node(K.FunctionDeclaration, {
-      modifiers: [{ kind: K.ExportKeyword }],
-      name: id('Button'),
-      parameters: [{ type: node(K.TypeReference, { typeName: id('ForwardProps') }) }]
-    }, [id('buttonVariants'), node(K.JsxSelfClosingElement)]),
-    node(K.VariableStatement, {
-      modifiers: [{ kind: K.ExportKeyword }],
-      declarationList: {
-        declarations: [{
-          name: id('Badge'),
-          type: node(K.TypeReference, {
-            typeName: id('React.FC'),
-            typeArguments: [node(K.TypeLiteral, { members: [propSig('count', 'number')] })]
-          }),
-          initializer: node(K.ArrowFunction, { parameters: [] }, [node(K.JsxSelfClosingElement)])
-        }]
-      }
-    })
-  ];
-
-  const tsxResult = analyzeFileWithTS('/repo/src/ui/Buttons.tsx', '', mockTs);
+test('real TypeScript: scope CVA and resolve forward references, React.FC, imports and Vue defineProps', () => {
+  const tsxResult = analyzeFileWithTS('/repo/src/ui/Buttons.tsx', `
+    import type { T } from './types';
+    import { helper } from './helper';
+    type ForwardProps = BaseProps & { label: string };
+    interface BaseProps { id: string }
+    const buttonVariants = cva('btn', { variants: { intent: { primary: '', danger: '' } } });
+    export const API_URL = 'https://api.example.com';
+    export function PlainHelper() { return 1; }
+    export function Button(props: ForwardProps) { buttonVariants(); return <button />; }
+    export const Badge: React.FC<{ count: number }> = () => <span />;
+  `, ts);
   assert.deepEqual(tsxResult.runtimeImports, ['./helper']);
   assert.deepEqual(tsxResult.typeOnlyImports, ['./types']);
   const names = tsxResult.components.map(c => c.name);
@@ -812,32 +665,150 @@ test('analyzeFileWithTS scopes cva variants per component, rejects .tsx constant
   assert.ok(badgeComp.props.some(p => p.name === 'count'), 'React.FC inline prop resolved');
   assert.ok(!badgeComp.props.some(p => p.name === 'intent'), 'buttonVariants must NOT leak onto unrelated Badge component');
 
-  // Verify Vue <script setup> defineProps ignores unrelated internal interfaces in AST mode
-  currentStatements = [
-    node(K.InterfaceDeclaration, {
-      name: id('InternalApiShape'),
-      members: [propSig('secret', 'string')]
-    }),
-    node(K.VariableStatement, {
-      declarationList: {
-        declarations: [{
-          name: id('props'),
-          initializer: node(K.CallExpression, {
-            expression: id('defineProps'),
-            typeArguments: [node(K.TypeLiteral, { members: [propSig('tone', "'ok' | 'err'", true)] })],
-            arguments: []
-          })
-        }]
-      }
-    }, [node(K.CallExpression, {
-      expression: id('defineProps'),
-      typeArguments: [node(K.TypeLiteral, { members: [propSig('tone', "'ok' | 'err'", true)] })],
-      arguments: []
-    })])
-  ];
-  const vueResult = analyzeFileWithTS('/repo/src/ui/StatusPill.vue', '<script setup lang="ts"></script>', mockTs);
+  const vueResult = analyzeFileWithTS('/repo/src/ui/StatusPill.vue', `
+    <script setup lang="ts">
+      interface InternalApiShape { secret: string }
+      const icon = cva('', { variants: { color: { red: '' } } });
+      const pill = tv({ variants: { tone: { ok: '', err: '' } } });
+      defineProps<VariantProps<typeof pill>>();
+    </script>
+  `, ts);
   assert.equal(vueResult.components.length, 1);
   assert.equal(vueResult.components[0].name, 'StatusPill');
   assert.deepEqual(vueResult.components[0].props.map(p => p.name), ['tone']);
+  assert.equal(vueResult.components[0].props[0].type, "'ok' | 'err'");
 });
+
+for (const compiler of [null, ts]) {
+  const engine = compiler ? `TypeScript ${compiler.version}` : 'fallback';
+
+  test(`${engine}: inherited paths, package configs and workspace export maps`, () => {
+    const root = makeTempDir();
+    try {
+      writeFiles(root, {
+        'node_modules/@company/config/package.json': '{"name":"@company/config"}',
+        'node_modules/@company/config/react.json': JSON.stringify({
+          compilerOptions: { baseUrl: '../../..', paths: { '@old': ['src/old.ts'] } }
+        }),
+        'tsconfig.json': '{"extends":"@company/config/react.json"}',
+        'src/main.ts': '',
+        'src/old.ts': '',
+        'src/new.ts': '',
+        'packages/ui/package.json': JSON.stringify({
+          name: '@acme/ui',
+          exports: {
+            './button': { import: './src/components/Button.tsx' },
+            './icons/private': null,
+            './icons/*': './src/svg/*.js'
+          }
+        }),
+        'packages/ui/src/components/Button.tsx': '',
+        'packages/ui/src/svg/user.js': '',
+        'packages/ui/src/svg/private.js': '',
+        'packages/ui/src/private.ts': ''
+      });
+      const files = new Set(collectFilesGitAware(root));
+      const main = path.join(root, 'src/main.ts');
+      const inherited = createImportResolver(root, files, compiler);
+      assert.equal(inherited(main, '@old'), path.join(root, 'src/old.ts'));
+      writeFiles(root, {
+        'tsconfig.json': JSON.stringify({
+          extends: '@company/config/react.json', compilerOptions: { paths: { '@new': ['src/new.ts'] } }
+        })
+      });
+      const resolve = createImportResolver(root, files, compiler);
+      assert.equal(resolve(main, '@old'), null);
+      assert.equal(resolve(main, '@new'), path.join(root, 'src/new.ts'));
+      assert.equal(resolve(main, '@new/extra'), null);
+      assert.equal(resolve(main, '@acme/ui/button'), path.join(root, 'packages/ui/src/components/Button.tsx'));
+      assert.equal(resolve(main, '@acme/ui/icons/user'), path.join(root, 'packages/ui/src/svg/user.js'));
+      assert.equal(resolve(main, '@acme/ui/icons/private'), null);
+      assert.equal(resolve(main, '@acme/ui/private'), null);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(`${engine}: mixed type bindings traverse all barrel levels and count each component separately`, () => {
+    const root = makeTempDir();
+    try {
+      writeFiles(root, {
+        'ui/index.ts': `export { Action, type Theme } from './buttons';`,
+        'ui/buttons/index.ts': `export { Button as Action } from './controls';\nexport type { Theme } from './theme';`,
+        'ui/buttons/theme.ts': 'export interface Theme { dark: boolean }',
+        'ui/buttons/controls.tsx': `
+          export function Button() { return <button />; }
+          export default function Badge() { return <span />; }
+          export const Unused = () => <div />;
+        `,
+        'a.ts': `import { Action, type Theme } from './ui';\nimport { Button } from './ui/buttons/controls';`,
+        'b.ts': `import { Action as Save } from './ui';`,
+        'c.ts': `import Badge from './ui/buttons/controls';`,
+        'd.ts': `import type { Button } from './ui/buttons/controls';`
+      });
+      const { compactGraph: graph } = scanRepository(root, { ts: compiler });
+      assert.deepEqual(graph.importedBy['ui/buttons/index.ts'], ['a.ts', 'b.ts']);
+      assert.deepEqual(graph.importedBy['ui/buttons/theme.ts'], ['a.ts']);
+      assert.deepEqual(graph.directImportedBy['ui/buttons/theme.ts'], ['ui/buttons/index.ts']);
+      assert.deepEqual(graph.importedBy['ui/buttons/controls.tsx'], ['a.ts', 'b.ts', 'c.ts', 'd.ts']);
+      assert.deepEqual(graph.files['ui/buttons/controls.tsx'].components.map(c => [c.name, c.fanIn]),
+        [['Button', 2], ['Badge', 1], ['Unused', 0]]);
+      const md = fs.readFileSync(path.join(root, '.agents/wiki/_generated/COMPONENT_INDEX.md'), 'utf8');
+      assert.ok(md.includes('| **Badge** | 1 |'));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(`${engine}: type queries do not close runtime cycles; mixed JS modules remain discoverable`, () => {
+    const root = makeTempDir();
+    try {
+      writeFiles(root, {
+        'src/app/main.ts': `
+          type User = import('../models').User;
+          const lazy = () => import('../lib/load.mjs');
+          export const start = 42;
+        `,
+        'src/models/index.ts': `import { start } from '../app/main';\nexport interface User { name: string }`,
+        'src/lib/load.mjs': `import './shim.cjs';`,
+        'src/lib/shim.cjs': `require('./helper.js');`,
+        'src/lib/helper.js': 'module.exports = 42;',
+        'src/lib/external.d.mts': 'export declare const external: number;'
+      });
+      const { compactGraph: graph, runtimeModuleEdges } = scanRepository(root, { ts: compiler });
+      assert.deepEqual(graph.files['src/app/main.ts'].typeOnlyDeps, ['src/models/index.ts']);
+      assert.deepEqual(graph.files['src/app/main.ts'].runtimeDeps, ['src/lib/load.mjs']);
+      assert.deepEqual(graph.files['src/lib/load.mjs'].deps, ['src/lib/shim.cjs']);
+      assert.deepEqual(graph.files['src/lib/shim.cjs'].deps, ['src/lib/helper.js']);
+      assert.ok(!graph.files['src/lib/external.d.mts']);
+      assert.ok(runtimeModuleEdges.has('src/models-->src/app'));
+      assert.ok(!runtimeModuleEdges.has('src/app-->src/models'));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test(`${engine}: deep diamond and cyclic star barrels retain both paths without duplicating consumers`, () => {
+    const root = makeTempDir();
+    try {
+      const files = {
+        'leaf.tsx': 'export function Chip() { return <span />; }',
+        'entry.ts': `import { Chip } from './level20';`,
+        'level0.ts': `export * from './leaf';\nexport * from './level1';`
+      };
+      for (let i = 1; i <= 20; i++) {
+        files[`level${i}.ts`] = `export * from './left${i}';\nexport * from './right${i}';`;
+        files[`left${i}.ts`] = files[`right${i}.ts`] = `export * from './level${i - 1}';`;
+      }
+      writeFiles(root, files);
+      const { compactGraph: graph } = scanRepository(root, { ts: compiler });
+      for (const rel of ['left10.ts', 'right10.ts', 'level0.ts', 'leaf.tsx']) {
+        assert.deepEqual(graph.importedBy[rel], ['entry.ts']);
+      }
+      assert.equal(graph.files['leaf.tsx'].components[0].fanIn, 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
