@@ -9,6 +9,6 @@
   },
   "scripts": {
     "check": "node --check install.mjs && node --check scripts/detect_env.mjs && node --check scripts/run_cli_review.mjs && node --check scripts/session_start.mjs && node --check skills/arch-best-practices/scripts/find_gold_repos.mjs && node --check skills/ts-repo-wiki/scripts/scan_ts_graph.mjs && node --check skills/ts-repo-wiki/scripts/render_graph_viewer.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test"
   }
 }

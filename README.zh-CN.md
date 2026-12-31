@@ -91,6 +91,7 @@ flowchart LR
 - **内部提示词语言**：插件内部的规则与技能提示词（`rules/AGENTS.md`、`skills/*/SKILL.md` 及 `skills/arch-best-practices/references/*.md`）目前以**中文**编写，审查结论与用户交互会自动适配用户所使用的语言。
 - **App 与 CLI 预览差异**：对话内 `generative_ui` 交互式图谱预览为 **Antigravity App 专属能力**；在 `agy` CLI 环境下，`ts-repo-wiki` 会直接提供本地 `.agents/wiki/_generated/graph-viewer.html` 文件链接供浏览器打开。
 - **终端沙盒与网络权限**：模式 C 外部 CLI 审查（`scripts/run_cli_review.mjs`）与 GitHub 开源标杆检索（`skills/arch-best-practices/scripts/find_gold_repos.mjs`）需要访问网络或宿主机 CLI，须在 Antigravity 默认 Terminal Sandbox 之外（非沙盒 / `BypassSandbox` 模式）运行。
+- **模式 C 审查范围**：开始任务前用 `git rev-parse HEAD` 记录基准提交。合入后及复审时向 `scripts/run_cli_review.mjs` 传入同一个 `--base=<sha>`。省略时只审查未提交改动。没有改动、Git 失败或已跟踪文件的差异超过 60,000 字节时，脚本会在提交审查前停止；大改动请改用原生逐文件审查。
 
 ---
 
@@ -154,6 +155,8 @@ node install.mjs --link
 bash install.sh --project   # 或：bash install.sh / bash install.sh --link
 ```
 
+请为 `--target` 指定独立的插件目录。两种安装方式都会拒绝覆盖无关文件或非空的非插件目录。升级会替换已有的 Swarm Forge 安装，包括安装目录内的本地修改。
+
 安装后无需重启 Antigravity，下一轮对话起自动生效，也可在左侧 **Plugins** 面板中随时一键开关或查看状态。
 
 ### 方式三：仅安装 Skills（`npx skills` — 部分功能）
@@ -184,7 +187,7 @@ npx skills add MICAHFANG/agy-swarm-forge
 # 运行完整测试套件
 npm test
 # 等价命令：
-node --test test/*.test.mjs
+node --test
 
 # 校验 Antigravity 插件清单与结构
 agy plugin validate --strict .

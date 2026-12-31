@@ -78,6 +78,7 @@ test('run_cli_review: parses --flag=val and --flag val, validates timeout and ro
   assert.throws(() => parseCliArgs(['--cli=codex', '--timeout=-10']), /Invalid --timeout/);
   assert.throws(() => parseCliArgs(['--cli=codex', '--round=0']), /Invalid --round/);
   assert.throws(() => parseCliArgs(['--cli=codex', '--unknown-flag=1']), /Unknown flag/);
+  assert.throws(() => parseCliArgs(['--base=']), /Missing value for flag --base/);
   assert.throws(() => parseCliArgs(['--cli']), /Missing value/);
 });
 
@@ -119,13 +120,15 @@ test('run_cli_review: fails fast on non-git repo, includes untracked files and h
     runGit(repo, ['init']);
     fs.writeFileSync(path.join(repo, 'staged.ts'), 'export const a: number = 1;\n');
     runGit(repo, ['add', 'staged.ts']);
+    fs.appendFileSync(path.join(repo, 'staged.ts'), 'export const unstaged = 2;\n');
     fs.writeFileSync(path.join(repo, 'brand-new.ts'), 'export const brandNew = 42;\n');
     fs.writeFileSync(path.join(repo, 'blob.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
 
     // Initial-commit repo (no HEAD yet)
     const ctx = collectReviewContext(repo);
     assert.equal(ctx.hasHead, false);
-    assert.match(ctx.diffOut, /export const a: number = 1;/);
+    assert.match(ctx.diffOut, /^\+export const a: number = 1;/m);
+    assert.match(ctx.diffOut, /^\+export const unstaged = 2;/m);
     assert.ok(ctx.untrackedFiles.includes('brand-new.ts'));
     assert.match(ctx.untrackedOut, /brand-new\.ts/);
     assert.match(ctx.untrackedOut, /export const brandNew = 42;/);
@@ -136,6 +139,70 @@ test('run_cli_review: fails fast on non-git repo, includes untracked files and h
     assert.match(prompt, /brand-new\.ts/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('run_cli_review: pre-task base includes both merged branches in the external prompt', () => {
+  const repo = makeTempDir('sf-merged-');
+  try {
+    runGit(repo, ['init', '-b', 'main']);
+    runGit(repo, ['config', 'user.name', 'Test']);
+    runGit(repo, ['config', 'user.email', 'test@example.org']);
+    runGit(repo, ['config', 'commit.gpgSign', 'false']);
+    runGit(repo, ['commit', '--allow-empty', '-m', 'base']);
+    const base = runGit(repo, ['rev-parse', 'HEAD']).trim();
+    for (const branch of ['one', 'two']) {
+      runGit(repo, ['checkout', '-b', branch, base]);
+      fs.writeFileSync(path.join(repo, `${branch}.ts`), `export const ${branch} = true;\n`);
+      runGit(repo, ['add', `${branch}.ts`]);
+      runGit(repo, ['commit', '-m', branch]);
+      runGit(repo, ['checkout', 'main']);
+      runGit(repo, ['merge', '--no-ff', '-m', `merge ${branch}`, branch]);
+    }
+    assert.equal(runGit(repo, ['status', '--porcelain']), '');
+
+    const review = (...args) => spawnSync(process.execPath, [
+      path.join(REPO_ROOT, 'scripts', 'run_cli_review.mjs'), '--repo', repo,
+      '--cli=custom', '--allow-custom-cmd', '--cmd-argv',
+      JSON.stringify([process.execPath, '-e', 'process.stdin.pipe(process.stdout)']), ...args
+    ], { encoding: 'utf8' });
+    const missing = review();
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /No changes.*--base/);
+    const invalid = review('--base=not-a-commit');
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /git rev-parse.*failed/);
+    const merged = review('--base', base);
+    assert.equal(merged.status, 0, merged.stderr);
+    assert.match(merged.stdout, /^\+export const one = true;/m);
+    assert.match(merged.stdout, /^\+export const two = true;/m);
+
+    fs.appendFileSync(path.join(repo, 'two.ts'), 'export const revision = 2;\n');
+    const retry = review(`--base=${base}`, '--round=2');
+    assert.equal(retry.status, 0, retry.stderr);
+    assert.match(retry.stdout, /^\+export const one = true;/m);
+    assert.match(retry.stdout, /^\+export const revision = 2;/m);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('run_cli_review: refuses oversized diffs instead of reviewing an empty or partial patch', () => {
+  const repo = makeTempDir('sf-large-diff-');
+  try {
+    runGit(repo, ['init']);
+    const file = path.join(repo, 'large.ts');
+    fs.writeFileSync(file, Buffer.alloc(8 * 1024 * 1024 + 1, 'x'));
+    runGit(repo, ['add', 'large.ts']);
+    assert.throws(() => collectReviewContext(repo), /git diff exceeded .*byte limit/);
+
+    // Each layer fits on its own, but the combined UTF-8 patch does not.
+    fs.writeFileSync(file, '甲'.repeat(1000) + '\n');
+    runGit(repo, ['add', 'large.ts']);
+    fs.appendFileSync(file, '乙'.repeat(1000) + '\n');
+    assert.throws(() => collectReviewContext(repo, { maxDiffBytes: 8000 }), /Combined git diff exceeded/);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });
 
@@ -447,6 +514,54 @@ test('install.mjs: guards against self-deletion and installs complete plugin int
   }
 });
 
+test('install.mjs: refuses unrelated files, non-plugin directories and source checkouts', () => {
+  const tmp = makeTempDir('sf-preserve-');
+  try {
+    const file = path.join(tmp, 'work.txt');
+    fs.writeFileSync(file, 'keep me');
+    const refuse = (target, link = false) => {
+      assert.throws(() => installPlugin({ target, link }), /Refusing to replace/);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'keep me');
+    };
+    refuse(file);
+    refuse(tmp);
+    fs.writeFileSync(path.join(tmp, 'plugin.json'), '{"name":"other-plugin"}');
+    refuse(tmp, true);
+    fs.writeFileSync(path.join(tmp, 'plugin.json'), '{');
+    refuse(tmp);
+    fs.copyFileSync(path.join(REPO_ROOT, 'plugin.json'), path.join(tmp, 'plugin.json'));
+    fs.mkdirSync(path.join(tmp, '.git'));
+    refuse(tmp);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('install.mjs: failed staging preserves the old install; copy and link upgrades replace it', () => {
+  const tmp = makeTempDir('sf-upgrade-');
+  try {
+    const target = path.join(tmp, 'plugin');
+    fs.mkdirSync(target);
+    installPlugin({ target });
+    const old = path.join(target, 'README.md');
+    fs.writeFileSync(old, 'previous version');
+    const incomplete = path.join(tmp, 'incomplete');
+    fs.mkdirSync(incomplete);
+    fs.copyFileSync(path.join(REPO_ROOT, 'plugin.json'), path.join(incomplete, 'plugin.json'));
+    assert.throws(() => installPlugin({ target, sourceDir: incomplete }), { code: 'ENOENT' });
+    assert.equal(fs.readFileSync(old, 'utf8'), 'previous version');
+
+    installPlugin({ target, link: true });
+    assert.ok(fs.lstatSync(target).isSymbolicLink());
+    installPlugin({ target });
+    assert.ok(fs.lstatSync(target).isDirectory());
+    assert.equal(fs.readFileSync(old, 'utf8'), fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8'));
+    assert.deepEqual(fs.readdirSync(tmp).sort(), ['incomplete', 'plugin']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 // ============================================================================
 // 5. find_gold_repos.mjs
 // ============================================================================
@@ -523,7 +638,16 @@ test('package.json has zero npm dependencies, Node >= 18 engine, and shell scrip
   const installSh = fs.readFileSync(path.join(REPO_ROOT, 'install.sh'), 'utf8');
   if (process.platform !== 'win32') {
     assert.ok(!installSh.includes('\r\n'), 'install.sh must use LF line endings');
+    const target = makeTempDir('sf-shell-');
+    try {
+      const file = path.join(target, 'keep.txt');
+      fs.writeFileSync(file, 'user data');
+      const result = spawnSync('bash', [path.join(REPO_ROOT, 'install.sh'), '--target', target], { encoding: 'utf8' });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Refusing to replace/);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'user data');
+    } finally {
+      fs.rmSync(target, { recursive: true, force: true });
+    }
   }
-  assert.match(installSh, /--project/);
-  assert.match(installSh, /Refusing to remove target/);
 });

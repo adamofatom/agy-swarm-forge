@@ -40,9 +40,10 @@ description: >-
      ```bash
      # 优先解析插件根目录脚本（相对本技能为 ../../scripts/run_cli_review.mjs，或 ~/.gemini/config/plugins/swarm-forge/scripts/run_cli_review.mjs）
      # 默认使用目标 CLI 的默认模型，或按用户显式配置追加 --model=<verified-slug>（严禁写死未验证短名）
-     node "<resolved-plugin-root>/scripts/run_cli_review.mjs" --repo="<repo>" --cli=codex --spec=".agents/specs/<slug>.md" --round=1
-     node "<resolved-plugin-root>/scripts/run_cli_review.mjs" --repo="<repo>" --cli=claude --spec=".agents/specs/<slug>.md" --round=1
+     node "<resolved-plugin-root>/scripts/run_cli_review.mjs" --repo="<repo>" --base="<task-base>" --cli=codex --spec=".agents/specs/<slug>.md" --round=1
+     node "<resolved-plugin-root>/scripts/run_cli_review.mjs" --repo="<repo>" --base="<task-base>" --cli=claude --spec=".agents/specs/<slug>.md" --round=1
      ```
+   - `<task-base>` 必须使用 Phase 1 记录的提交，两轮审查共用。仅在仓库尚无首次提交时省略 `--base`，分别检查暂存与未暂存改动。空改动或 Git 报错时停止并核对基准；超过大小限制时改用原生审查，按改动文件清单逐项核查并报告未覆盖的文件。不得将失败或未覆盖完整的审查判为 PASS。
    - **环境与安全注意事项**：
      - **Standalone `npx skills` 降级**：若仅通过 `npx skills` 单独安装了 `skills/` 而缺少插件根 `scripts/run_cli_review.mjs`，自动降级为 Mode A 或 Mode B 原生审查并提示用户；
      - **Terminal Sandbox 与网络权限**：外部 CLI 需访问宿主机 CLI 凭证与外网，在 Antigravity 默认无网 Terminal Sandbox 下会被拦截，需按审批流程在沙箱外执行或自动降级回 `fallbackModel`；
@@ -57,6 +58,7 @@ description: >-
 ### Phase 1：建群与切片（首回合快速启动，立即返回 `open_board`）
 
 1. 用 `swarm{action: "title", title: "<简短任务名>"}` 命名蜂巢。
+   - **派发前锁定审查基准**：`@coordinator` 在主工作区用 `git rev-parse --verify HEAD` 记录当前提交为 `task-base`，传给 `@reviewer`；不得在合入后重新取值。若尚无首次提交，记录该状态，首次提交前使用 `inherit` 模式。
 2. **文件所有权硬隔离**：按不重叠的文件/模块边界切分 `author-*`（严禁两个 Author 改同一批文件！）。
    - 若 `grill-spec` 或现有 `.agents/wiki/` 已摸清复用组件与文件边界，**直接跳过 `scout`**，首回合即添加 `author-*`、`reviewer`、`wiki`；
    - 仅当仓库较大、复用关系尚不明晰时，才先加 `scout`（让 `author-*` 依赖 `scout` 的清单 `#seq`）。
@@ -91,7 +93,7 @@ description: >-
 
 1. **有界集成门禁（只跑 1 次，动态适配包管理器与 Diff 基准！）**：
    - 先识别仓库真实包管理器（`pnpm` / `npm` / `yarn` / `bun`）与测试框架（读 `package.json`），**严禁硬编码 `vitest` 或 `pnpm --filter ...[HEAD~1]`**；
-   - 通过 `git status --short` + 工作区/暂存区 diff + 未追踪新文件（或分支 `git diff <merge-base>...HEAD`）确定真实改动文件集；
+   - 使用 `git diff --name-only <task-base> --` 确定自任务开始至当前工作树的全部改动（含已合入的提交）；尚无 HEAD 时分别读 `git diff --cached` 和 `git diff`。两种情况均用 `git ls-files --others --exclude-standard` 补齐未追踪新文件；
    - `reviewer` 统一执行 **唯一一次** 类型检查与按影响面收敛的测试，设硬超时上限（`60s~90s`）：利用 `graph.json` 的 `importedBy` 或测试框架的关联测试模式（如 Vitest `related` / Jest `--findRelatedTests` / 目标测试目录）只测受波及范围，超时即中止并收缩范围。
 2. `reviewer`（按配置执行 Mode A / Mode B / Mode C）加载 `strict-review` 与改动实际触及的 `arch-best-practices/references/*.md`，以异构视角逐项核查（不适用维度按 N/A 等比例重分配权重）。
 3. **返修闭环、“质疑前提（Attack the Premise）”与最多 2 轮熔断**：

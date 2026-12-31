@@ -112,41 +112,31 @@ function isSameOrAncestor(candidateDir, sourceReal, platform = process.platform)
   return false;
 }
 
-function assertSafeTarget(sourceDir, targetDir, platform = process.platform) {
-  const sourceReal = fs.realpathSync(sourceDir);
-  const targetResolved = path.resolve(targetDir);
-
-  if (fs.existsSync(targetResolved)) {
-    let lstat;
-    try {
-      lstat = fs.lstatSync(targetResolved);
-    } catch {
-      lstat = null;
-    }
-
-    // If target is a symlink, removing it only unlinks the link (never deletes sourceDir).
-    // If target is NOT a symlink, refuse if it resolves to sourceDir or is an ancestor of sourceDir.
-    if (lstat && !lstat.isSymbolicLink()) {
-      const targetReal = fs.realpathSync(targetResolved);
-      if (isSameOrAncestor(targetReal, sourceReal, platform)) {
-        throw new Error(
-          `[Swarm Forge] Refusing to remove target "${targetResolved}": it resolves to or contains the source repository "${sourceReal}".`
-        );
-      }
-    }
-  } else {
-    // Target does not exist yet; check logical path after resolving existing parent
-    const parent = path.dirname(targetResolved);
-    const parentReal = fs.existsSync(parent) ? fs.realpathSync(parent) : parent;
-    const logicalTarget = path.join(parentReal, path.basename(targetResolved));
-    if (isSameOrAncestor(logicalTarget, sourceReal, platform)) {
-      throw new Error(
-        `[Swarm Forge] Refusing target "${targetResolved}": it resolves to or contains the source repository "${sourceReal}".`
-      );
-    }
+function isSwarmForge(dir) {
+  const manifest = path.join(dir, 'plugin.json');
+  if (!fs.lstatSync(manifest, { throwIfNoEntry: false })?.isFile()) return false;
+  try {
+    return JSON.parse(fs.readFileSync(manifest, 'utf8'))?.name === 'swarm-forge';
+  } catch (err) {
+    if (err instanceof SyntaxError) return false;
+    throw err;
   }
+}
 
-  return { sourceReal, targetResolved };
+function hasReplaceableTarget(target, source, platform) {
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (stat.isDirectory()) {
+    if (isSameOrAncestor(fs.realpathSync(target), source, platform)) {
+      throw new Error(`[Swarm Forge] Refusing to remove target "${target}": it resolves to or contains the source repository "${source}".`);
+    }
+    const entries = fs.readdirSync(target);
+    if (!entries.length || (!entries.includes('.git') && isSwarmForge(target))) return true;
+  } else if (stat.isSymbolicLink() && isSwarmForge(target)) {
+    // Move the link itself, never the directory it points to.
+    return true;
+  }
+  throw new Error(`[Swarm Forge] Refusing to replace "${target}": choose an empty directory or an existing Swarm Forge installation.`);
 }
 
 function setPosixExecutableBits(rootDir, platform = process.platform) {
@@ -181,41 +171,47 @@ export function installPlugin(options = {}) {
       ? path.join(cwd, '.agents', 'plugins', 'swarm-forge')
       : path.join(homeDir, '.gemini', 'config', 'plugins', 'swarm-forge'));
 
-  const { sourceReal, targetResolved } = assertSafeTarget(sourceDir, rawTarget, platform);
-
-  fs.mkdirSync(path.dirname(targetResolved), { recursive: true });
-
-  // Remove any existing installation or symlink safely
-  let existingStat = null;
-  try {
-    existingStat = fs.lstatSync(targetResolved);
-  } catch {
-    existingStat = null;
+  const sourceReal = fs.realpathSync(sourceDir);
+  const targetResolved = path.resolve(rawTarget);
+  const replace = hasReplaceableTarget(targetResolved, sourceReal, platform);
+  if (!isSwarmForge(sourceReal)) {
+    throw new Error(`[Swarm Forge] Invalid plugin.json in "${sourceReal}".`);
   }
 
-  if (existingStat) {
-    if (existingStat.isSymbolicLink()) {
-      fs.unlinkSync(targetResolved);
-    } else {
-      fs.rmSync(targetResolved, { recursive: true, force: true });
-    }
-  }
-
+  // Stage on the target filesystem so publication and rollback are renames.
+  const parent = path.dirname(targetResolved);
+  fs.mkdirSync(parent, { recursive: true });
+  const temp = fs.mkdtempSync(path.join(parent, '.swarm-forge-'));
+  const staged = path.join(temp, 'new');
+  const backup = path.join(temp, 'previous');
   const copiedEntries = [];
-  if (link) {
-    const linkType = platform === 'win32' ? 'junction' : 'dir';
-    fs.symlinkSync(sourceReal, targetResolved, linkType);
-    setPosixExecutableBits(sourceReal, platform);
-  } else {
-    fs.mkdirSync(targetResolved, { recursive: true });
-    for (const entry of PLUGIN_ENTRIES) {
-      const srcPath = path.join(sourceReal, entry);
-      if (!fs.existsSync(srcPath)) continue;
-      const destPath = path.join(targetResolved, entry);
-      fs.cpSync(srcPath, destPath, { recursive: true });
-      copiedEntries.push(entry);
+  let preserveBackup = false;
+  try {
+    if (link) {
+      fs.symlinkSync(sourceReal, staged, platform === 'win32' ? 'junction' : 'dir');
+    } else {
+      fs.mkdirSync(staged);
+      for (const entry of PLUGIN_ENTRIES) {
+        fs.cpSync(path.join(sourceReal, entry), path.join(staged, entry), { recursive: true });
+        copiedEntries.push(entry);
+      }
     }
-    setPosixExecutableBits(targetResolved, platform);
+    setPosixExecutableBits(staged, platform);
+
+    if (replace) fs.renameSync(targetResolved, backup);
+    try {
+      fs.renameSync(staged, targetResolved);
+    } catch (err) {
+      if (replace) {
+        // If rollback itself fails, leave the previous installation for recovery.
+        preserveBackup = true;
+        fs.renameSync(backup, targetResolved);
+        preserveBackup = false;
+      }
+      throw err;
+    }
+  } finally {
+    if (!preserveBackup) fs.rmSync(temp, { recursive: true, force: true });
   }
 
   return {

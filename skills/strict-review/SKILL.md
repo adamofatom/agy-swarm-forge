@@ -17,7 +17,7 @@ description: >-
 3. **对应领域的 `arch-best-practices/references/*.md` 手册**（仅按改动实际触及的技术栈选读：`software-architecture.md`、`postgres-drizzle-data.md`、`hono-redis-backend.md` 或 `nextjs-ts-frontend.md`）；
 4. **完整代码变更（禁止只看 `HEAD~1`！）**：
    - 先运行 `git status --short` 确认已修改文件与**未追踪的新增文件（untracked files）**；
-   - 审查未提交改动时读 `git diff` + `git diff --cached` 并逐一读取所有 untracked 新文件；审查已提交分支时用 `git diff <merge-base>...HEAD`；同时读被改函数及上下游调用方的完整上下文。
+   - Swarm 交接时优先用 `git diff <task-base> --` 审查从派发前到当前工作树的全部改动。独立审查未提交改动时读 `git diff` + `git diff --cached`；审查已提交分支时用 `git diff <merge-base>...HEAD`。逐一读取所有 untracked 新文件，同时读被改函数及上下游调用方的完整上下文。
 
 ---
 

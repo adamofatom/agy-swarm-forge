@@ -5,7 +5,7 @@
  * (Codex CLI, Claude Code CLI, OpenCode CLI, Gemini CLI, or opt-in custom argv).
  *
  * Usage:
- *   node run_cli_review.mjs --repo=<path> --cli=<codex|claude|opencode|gemini> [--model=<slug>] [--spec=<rel-path>] [--round=1] [--timeout=120]
+ *   node run_cli_review.mjs --repo=<path> --cli=<codex|claude|opencode|gemini> [--base=<commit>] [--model=<slug>] [--spec=<rel-path>] [--round=1] [--timeout=120]
  *   node run_cli_review.mjs --repo <path> --cli custom --allow-custom-cmd --cmd-argv='["my-reviewer","--read-only"]'
  *
  * Note:
@@ -26,7 +26,7 @@ const DISALLOWED_SHELL_BINS = new Set([
   'cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'
 ]);
 
-const VALUE_FLAGS = new Set(['repo', 'cli', 'model', 'spec', 'round', 'timeout', 'cmd-argv', 'cmd']);
+const VALUE_FLAGS = new Set(['repo', 'base', 'cli', 'model', 'spec', 'round', 'timeout', 'cmd-argv', 'cmd']);
 const BOOLEAN_FLAGS = new Set(['allow-custom-cmd', 'dry-run', 'help']);
 
 export const USAGE_TEXT = `Usage:
@@ -35,6 +35,7 @@ export const USAGE_TEXT = `Usage:
 Options:
   --cli <name>            Required. One of: codex, claude, opencode, gemini, custom
   --repo <path>           Target git repository (default: current working directory)
+  --base <commit>         Compare the working tree to the pre-task commit (default: HEAD)
   --model <slug>          Optional explicit model slug (omitted unless specified)
   --spec <path>           Optional spec file path strictly inside --repo
   --round <int>           Review round number, positive integer (default: 1)
@@ -54,6 +55,7 @@ Security & Sandbox Notes:
 export function parseCliArgs(argv) {
   const opts = {
     repo: '',
+    base: '',
     cli: '',
     model: '',
     spec: '',
@@ -110,7 +112,10 @@ export function parseCliArgs(argv) {
     }
 
     if (key === 'repo') opts.repo = val;
-    else if (key === 'cli') opts.cli = val.toLowerCase();
+    else if (key === 'base') {
+      if (!val) throw new Error('Missing value for flag --base');
+      opts.base = val;
+    } else if (key === 'cli') opts.cli = val.toLowerCase();
     else if (key === 'model') opts.model = val;
     else if (key === 'spec') opts.spec = val;
     else if (key === 'cmd-argv') opts.cmdArgvRaw = val;
@@ -171,17 +176,30 @@ export function resolveSafeSpecPath(repoDir, specPath) {
   return candidate;
 }
 
-function runGitChecked(repoDir, gitArgs) {
-  return spawnSync('git', ['-C', repoDir, ...gitArgs], {
-    encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024
-  });
+function runGit(repoDir, gitArgs, { maxBuffer = 8 * 1024 * 1024, allowMissing = false } = {}) {
+  const res = spawnSync('git', ['-C', repoDir, ...gitArgs], { encoding: 'utf8', maxBuffer });
+  if (res.error?.code === 'ENOBUFS') {
+    throw new Error(`[run_cli_review] git ${gitArgs[0]} exceeded the ${maxBuffer}-byte limit. Review the affected files separately; no review was submitted.`);
+  }
+  if (res.error) throw new Error(`[run_cli_review] Failed to execute git: ${res.error.message}`);
+  if (allowMissing && res.status === 1) return '';
+  if (res.status !== 0) {
+    throw new Error(`[run_cli_review] git ${gitArgs.join(' ')} failed: ${res.stderr.trim() || res.signal || res.status}`);
+  }
+  return res.stdout;
 }
 
-function runGit(repoDir, gitArgs) {
-  const res = runGitChecked(repoDir, gitArgs);
-  if (res.error || res.status !== 0) return '';
-  return res.stdout || '';
+function collectTrackedDiff(repoDir, reference, maxDiffBytes) {
+  const diff = (...args) => runGit(repoDir, ['diff', ...args, '--'], { maxBuffer: maxDiffBytes });
+  if (reference) return diff(reference);
+
+  // An unborn branch has no HEAD to compare against. Both layers can be non-empty.
+  const staged = diff('--cached');
+  const unstaged = diff();
+  if (Buffer.byteLength(staged) + Buffer.byteLength(unstaged) > maxDiffBytes) {
+    throw new Error(`[run_cli_review] Combined git diff exceeded the ${maxDiffBytes}-byte limit. Review staged and unstaged changes separately.`);
+  }
+  return [staged && `=== STAGED ===\n${staged}`, unstaged && `=== UNSTAGED ===\n${unstaged}`].filter(Boolean).join('\n');
 }
 
 function readOptionalText(filePath, maxLen = 6000) {
@@ -225,6 +243,7 @@ function readBoundedUntrackedFile(filePath, maxBytes) {
 
 export function collectReviewContext(repoDir, options = {}) {
   const {
+    base = '',
     specPath = '',
     maxDiffBytes = 60000,
     maxUntrackedTotal = 20000,
@@ -237,40 +256,19 @@ export function collectReviewContext(repoDir, options = {}) {
     throw new Error(`[run_cli_review] Repository path does not exist or is not a directory: ${resolvedRepo}`);
   }
 
-  const gitCheck = runGitChecked(resolvedRepo, ['rev-parse', '--is-inside-work-tree']);
-  if (gitCheck.error) {
-    throw new Error(`[run_cli_review] Failed to execute git: ${gitCheck.error.message}`);
-  }
-  if (gitCheck.status !== 0 || (gitCheck.stdout || '').trim() !== 'true') {
+  if (runGit(resolvedRepo, ['rev-parse', '--is-inside-work-tree']).trim() !== 'true') {
     throw new Error(`[run_cli_review] Target directory is not a git repository: ${resolvedRepo}`);
   }
 
   const safeSpec = resolveSafeSpecPath(resolvedRepo, specPath);
-  const headCheck = runGitChecked(resolvedRepo, ['rev-parse', '--verify', 'HEAD']);
-  const hasHead = headCheck.status === 0;
-
-  const statusOut = runGit(resolvedRepo, ['status', '--short']).trim();
-
-  let diffOut = '';
-  if (hasHead) {
-    diffOut = runGit(resolvedRepo, ['diff', 'HEAD']);
-    if (!diffOut.trim()) diffOut = runGit(resolvedRepo, ['diff', '--cached']);
-    if (!diffOut.trim()) diffOut = runGit(resolvedRepo, ['diff']);
-  } else {
-    // Initial commit repository (no HEAD yet)
-    diffOut = runGit(resolvedRepo, ['diff', '--cached']);
-    if (!diffOut.trim()) diffOut = runGit(resolvedRepo, ['diff']);
-  }
-
-  if (diffOut.length > maxDiffBytes) {
-    diffOut = diffOut.slice(0, maxDiffBytes) + '\n\n...[diff truncated at 60KB for bounded review]...';
-  }
-
-  // Collect untracked new files missed by git diff HEAD
-  const untrackedRes = runGitChecked(resolvedRepo, ['ls-files', '--others', '--exclude-standard', '-z']);
-  const untrackedFiles = untrackedRes.status === 0 && untrackedRes.stdout
-    ? untrackedRes.stdout.split('\0').filter(Boolean)
-    : [];
+  const hasHead = Boolean(runGit(resolvedRepo, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowMissing: true }));
+  const reference = base
+    ? runGit(resolvedRepo, ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`]).trim()
+    : (hasHead ? 'HEAD' : '');
+  const statusOut = runGit(resolvedRepo, ['status', '--short']).trimEnd();
+  const diffOut = collectTrackedDiff(resolvedRepo, reference, maxDiffBytes);
+  const untrackedFiles = runGit(resolvedRepo, ['ls-files', '--others', '--exclude-standard', '-z'])
+    .split('\0').filter(Boolean);
 
   const repoReal = safeRealpath(resolvedRepo);
   const untrackedSections = [];
@@ -572,7 +570,10 @@ export function main(argv = process.argv.slice(2)) {
   const repoDir = path.resolve(opts.repo || process.cwd());
   let ctx;
   try {
-    ctx = collectReviewContext(repoDir, { specPath: opts.spec });
+    ctx = collectReviewContext(repoDir, { specPath: opts.spec, base: opts.base });
+    if (!ctx.diffOut && !ctx.untrackedOut) {
+      throw new Error('[run_cli_review] No changes to review. For committed changes, pass --base=<pre-task commit>.');
+    }
   } catch (err) {
     console.error(err.message);
     return 1;

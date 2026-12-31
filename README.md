@@ -91,6 +91,7 @@ flowchart LR
 - **Internal Prompt Language**: The plugin's internal rule and skill prompts (`rules/AGENTS.md`, `skills/*/SKILL.md`, and `skills/arch-best-practices/references/*.md`) are authored in **Chinese**, while review verdicts and interactive responses adapt to the user's language.
 - **App vs. CLI Preview**: In-chat `generative_ui` preview for the dependency graph is **Antigravity App-only**. In `agy` CLI, `ts-repo-wiki` links directly to the generated local `.agents/wiki/_generated/graph-viewer.html` file.
 - **Terminal Sandbox & Network Access**: Mode C external CLI review (`scripts/run_cli_review.mjs`) and GitHub exemplar search (`skills/arch-best-practices/scripts/find_gold_repos.mjs`) require network/host access outside Antigravity's default Terminal Sandbox (unsandboxed / `BypassSandbox` execution).
+- **Mode C review scope**: Save `git rev-parse HEAD` before starting work. Pass that same commit as `--base=<sha>` to `scripts/run_cli_review.mjs` after merging and on retries. Without it, only uncommitted changes are reviewed. Empty reviews, Git errors and tracked diffs over 60,000 bytes stop before submission; use native per-file review for larger changes.
 
 ---
 
@@ -154,6 +155,8 @@ On macOS / Linux, you can also run the shell wrapper:
 bash install.sh --project   # or: bash install.sh / bash install.sh --link
 ```
 
+Use a dedicated plugin directory for `--target`. Both installers refuse to replace unrelated files or non-empty directories belonging to other projects. Upgrades replace the existing Swarm Forge installation, including local edits inside it.
+
 Takes effect automatically on your next conversation turn—no restart required. You can toggle or inspect the plugin anytime under **Plugins** in Antigravity.
 
 ### Option 3: Standalone Skills Only (`npx skills` — Partial Functionality)
@@ -184,7 +187,7 @@ The repository uses Node.js's built-in test runner with **zero npm runtime depen
 # Run the full test suite
 npm test
 # Equivalent:
-node --test test/*.test.mjs
+node --test
 
 # Validate the Antigravity plugin manifest & layout
 agy plugin validate --strict .
