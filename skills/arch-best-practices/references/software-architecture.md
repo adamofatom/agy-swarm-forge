@@ -34,7 +34,7 @@ await confirmOrderPayment({ orderId, paymentRef, idempotencyKey });
 ## 2. [CRITICAL] 演进纪律：消灭“一件事两套写法”（Anti-Entropy）
 
 - **先减后加（Subtract Before You Add）**：在旧模块上叠加新逻辑前，先把废弃分支、死参数、没人调的兼容胶水清掉，在干净底座上扩建。
-- **杜绝新旧两套 API 长期并存**：仓库里只要同时存在 `fetchUserV1` 和 `fetchUserV2` 两套可用写法，后续 Agent 必然随机照抄其中一套导致腐化翻倍。重构内部公共方法时，**在同一批次迁移全部调用方并删掉旧入口**（利用 `.agents/wiki/_generated/graph.json` 的 `importedBy` 秒查全量调用点）。
+- **杜绝内部新旧两套 API 长期并存**：仓库里只要同时存在 `fetchUserV1` 和 `fetchUserV2` 两套可用内部写法，后续 Agent 必然随机照抄其中一套导致腐化翻倍。重构**内部**公共方法时，**在同一批次迁移全部调用方并删掉旧入口**（利用 `.agents/wiki/_generated/graph.json` 的 `importedBy` 秒查全量调用点）。*(注意：此规则仅限仓库内部方法与内部模块；对外公开的 REST/RPC 契约、已发布包导出或持久化 Schema 必须走版本演进与弃用周期，严禁静默破坏。)*
 - **先定核心数据结构再写分支逻辑（Data Shape First）**：“Bad programmers worry about the code. Good programmers worry about data structures.” 动手写 `if/else` 前，先把核心状态结构、实体关系与判别联合类型定准——数据结构对了，下游业务代码自然短小直观。
 
 ---

@@ -1,46 +1,54 @@
 ---
 name: swarm-delivery
 description: >-
-  在需求契约锁定后，或当用户显式要求“用 swarm / 蜂巢推进”（含语音输入谐音如“用这个 home 来推进”）时，
-  优先于内置同构 swarm 激活本技能：使用跨家族异构模型 Swarm 蜂巢（Gemini 3.8 Flash 侦察 + Gemini 4 Hydrogen/Neon 编码 +
-  Claude Sonnet/Opus 5.5 跨架构对抗式严审）执行全自动端到端交付。
+  当用户在活动 `/swarm` 会话中，或显式调用 `/swarm-delivery` / 明确要求多代理蜂巢并发推进 TypeScript 工程交付时使用：
+  以可验证的跨模型异构 Swarm 矩阵（Gemini Helium 侦察与图谱 + Gemini 4 Hydrogen/Neon 编码 +
+  Claude 5.5 / Gemini 4 Carbon / 本机外部 Coding CLI 跨视角对抗严审）执行端到端工程交付。
 ---
 
-# 跨家族异构蜂巢并发交付编排（`swarm-delivery`）
+# 跨模型异构蜂巢并发交付编排（`swarm-delivery`）
 
-本技能将 `swarm` 原生蜂巢能力与 **“Gemini 4 高吞吐编码 + Claude 5.5 跨架构挑刺终审”** 深度绑定：利用不同模型家族的正交视角彻底消除“同源模型自己写自己审的盲区”，同时天然分流 Gemini 与 Claude 两个独立配额池。
+本技能将 Antigravity 原生 `/swarm` 蜂巢协作与 **“高吞吐编码 + 异构视角对抗终审 + 增量 Wiki 沉淀”** 结合，消除同源模型“自写自审”的盲区。
 
-> **前置必读**：先从当前可用技能列表中加载并阅读内置 `swarm` 技能的 `SKILL.md`，掌握 `swarm`、`post_message`、`read_board`、`swarm_wait` 的基础协议（注意：创建蜂巢的首回合结束时 `post_message`/`read_board`/`swarm_wait` 才会在下一回合挂载，且首回合回复末尾必须单独一行原样输出 `open_board` 值以便用户打开面板查看实时进度）。
+> **使用前置条件与轻量替代方案**：
+> 1. **仅在活动 `/swarm` 会话或用户显式要求多代理并发时使用**：Antigravity 内置 `native_swarm` 技能设为 `disable-model-invocation: true`，**不要试图从可用技能列表里手动加载内置 `swarm` 技能**。若当前会话尚未处于 `/swarm`（或未挂载 `swarm` 工具），请提示用户先输入 `/swarm` 开启蜂巢，或改用更轻量的原生方案；
+> 2. **何时无需完整 Swarm**：若任务仅为单线程“规划 + 执行”，或确定性的分片扇出/预算流水线，优先使用单代理、Antigravity 原生 **Orchestrator** 或 **`run_workflow`**（成本更低、启动更快）；仅在多模块并行编写、需要实时协作与对抗返修时使用完整 Swarm；
+> 3. **面板首回合规范**：在首次创建蜂巢的回合结束时，按 `swarm` 工具返回在回复末尾单独一行原样输出 `open_board` 值，方便用户打开实时面板。
 
-## 一、 动态模型分工矩阵（优先读取用户配置，兼容原生跨家族与本机 Coding CLI 交叉评审）
+## 一、 动态模型分工矩阵（启动前必查 `swarm{action:"models"}`）
 
-**启动前必读配置**：依次检查项目 `.agents/swarm-forge.json` $\rightarrow$ 全局 `~/.gemini/config/swarm-forge.json`（项目级覆盖全局）。若两者均不存在，先按 `ts-repo-wiki` Step 0 探测本机 CLI 并弹出 1 轮 `ask_question` 让用户自选后落盘。
+**启动前必做两件事**：
+1. 依次读取项目 `.agents/swarm-forge.json` $\rightarrow$ 全局 `~/.gemini/config/swarm-forge.json`（项目级覆盖全局）。若两者均不存在，按 `ts-repo-wiki` Step 0 引导配置（若 `ask_question` 不可用则以纯文本编号提问确认后落盘）。
+2. 调用 `swarm{action: "models", all: true}` 核验当前账号**真实可用**的模型 ID，**严禁不经核验直接盲传写死的模型 ID**。
 
-创建 Worker 时严格按配置中的模型 ID 通过 `swarm{action: "add", model: "<model-id>", ...}` 固定模型（以下为默认推荐值）：
+> **订阅与 PAYG 额度提示**：`gemini-4-neon-*`、`gemini-4-carbon-*` 以及第三方 `claude-*-5-5-*` 仅在合规的 Pro / Team / PAYG 订阅及策略下可用（Free / Plus / Pro 试用或未开通 PAYG 的 Workspace 账号可能不可用）。若账号缺少某档模型，按 `swarm{action:"models"}` 返回结果回退到可用档位，或切换至 Mode B / Mode C。
 
-| 蜂巢角色 | Roster 命名规范 | 默认模型（可由 `swarm-forge.json` 覆盖） | `workspace` 模式 | 核心职责 |
+| 蜂巢角色 | Roster 命名规范 | 默认推荐模型（须经 `models` 核验，可由配置覆盖） | `workspace` 模式 | 核心职责 |
 | :--- | :--- | :--- | :--- | :--- |
-| **主控（你）** | `coordinator` | 当前会话模型（推荐 `Gemini 4 Neon`） | — | 任务切分、面板调度、冲突仲裁与最终汇报，**绝不亲自下场写大段业务代码** |
-| **复用侦察兵** | `scout` | `gemini-3.8-flash-medium` | `inherit` | 秒查 `.agents/wiki/` 与 `arch-best-practices`（陌生技术调 `context7` / `find_gold_repos.mjs`） |
-| **常规编码工兵** | `author-<slice>` | `gemini-4-hydrogen-high` | 多作者用 `share`，单作者用 `inherit` | 常规业务切片、扩展现有组件 `variant`、补齐本领域 DDD 秒测（`<= 30s`） |
-| **核心攻坚工兵** | `author-<core>` | `gemini-4-neon-high` | 多作者用 `share`，单作者用 `inherit` | 复杂跨模块数据建模、PGSQL/Redis 高并发链路与底层抽象改造 |
-| **跨架构终审官** | `reviewer` | 按配置支持 3 种模式（见下） | `inherit` | 统一跑**唯一一次带超时影响面测试**，并执行 `strict-review` 跨模型对抗打分 |
-| **图谱记忆官** | `wiki` | `gemini-3.8-flash-medium` | `inherit` | 合入终审后重跑 AST 图谱脚本（含 `graph-viewer.html`），增量更新 Wiki 与 `PITFALLS.md` |
+| **主控（你）** | `coordinator` | 当前会话模型 | — | 任务切分、面板调度、**`share` 分支合入与冲突仲裁**、最终汇报，不亲自写大段业务代码 |
+| **复用侦察兵（按需）** | `scout` | `gemini-helium-medium`（备选 `gemini-4-hydrogen-medium`/`high`） | `inherit` | 仅当复用边界尚不明晰时启用；查 `.agents/wiki/` 与 `arch-best-practices`（陌生库优先 `context7`，不可用则查本地类型/`search_web`） |
+| **常规编码工兵** | `author-<slice>` | `gemini-4-hydrogen-high` | 并行编辑/构建用 `share`；单作者或不重叠轻量改动用 `inherit` | 常规业务切片、扩展组件 `variant`、提交前跑局部类型检查与领域单测（`<= 30s`） |
+| **核心攻坚工兵** | `author-<core>` | `gemini-4-neon-high` | 同上 | 复杂跨模块数据建模、高并发链路与底层抽象改造 |
+| **跨视角终审官** | `reviewer` | 按配置支持 3 种模式（见下） | `inherit` | 对**已合入主工作区**的完整改动执行**唯一一次有界集成验证** + `strict-review` 只读审查 |
+| **图谱记忆官** | `wiki` | `gemini-helium-medium`（备选 `gemini-4-hydrogen-medium`） | `inherit` | 终审通过后重跑 AST 图谱脚本（含 `graph-viewer.html`），增量更新 Wiki 与 `PITFALLS.md` |
 
-**`reviewer` 三种交叉评审模式（由用户初始化时自选）**：
-1. **模式 A — Antigravity 原生 Claude 5.5（默认推荐）**：日常 `claude-sonnet-5-5-high`，高危底座/并发锁/权限计费升级 `claude-opus-5-5-high`；若 Claude 额度耗尽自动回退 `fallbackModel`（默认 `gemini-4-carbon-high`）。
-2. **模式 B — Antigravity 原生 Gemini 4 Carbon 兜底（省 Claude 额度）**：日常 `gemini-4-neon-high` 或直接 `gemini-4-carbon-high`，零消耗 Claude 配额池。
-3. **模式 C — 本机外部 Coding CLI 交叉评审（强烈推荐给装有 Codex / Claude CLI 的用户！）**：
-   - `reviewer` Worker 本身挂 **`gemini-4-neon-medium`** 作为稳定外壳执行器：先可靠跑完本地唯一一次有界集成测试（`tsc` + 影响面单测），再调用插件根目录的 `scripts/run_cli_review.mjs` 把 `git diff` + 契约 + `strict-review` 规则送入用户指定的本机外部 CLI 做真·跨厂商只读交叉审查，并精准解析裁决结果回传面板：
+**`reviewer` 三种交叉评审模式**：
+1. **Mode A — Antigravity 原生跨家族 Claude 5.5**：日常 `claude-sonnet-5-5-high`，高危底座/并发锁/权限计费升级 `claude-opus-5-5-high`（需合规订阅/PAYG）；若 Claude 额度不足自动回退 `fallbackModel`（默认 `gemini-4-carbon-high`）。
+2. **Mode B — Antigravity 纯 Gemini 异构终审（零 Claude 消耗）**：统一使用 **`gemini-4-carbon-high`**（当 `author-<core>` 为 `gemini-4-neon-high` 时**禁止**复用 `neon` 自审，确保异构视角）。
+3. **Mode C — 本机外部 Coding CLI 交叉评审（支持 `codex` / `claude` / `gemini` / `opencode`）**：
+   - `reviewer` Worker 本身挂 `gemini-4-neon-medium`（或可用 Gemini 档位）作为外壳执行器：先可靠跑完本地唯一一次有界集成测试，再调用插件根目录的 `scripts/run_cli_review.mjs` 将 `git diff`（含 untracked 新文件）+ 契约 + `strict-review` 规则通过 **stdin** 送入本机外部 CLI 做交叉审查：
      ```bash
-     # 例如 Codex CLI 连接 Astra / Sol：
-     node "<插件根目录>/scripts/run_cli_review.mjs" --repo="<repo>" --cli=codex --model=astra --spec=".agents/specs/<slug>.md" --round=1
-     # 或本机 Claude Code CLI：
-     node "<插件根目录>/scripts/run_cli_review.mjs" --repo="<repo>" --cli=claude --model=sonnet --spec=".agents/specs/<slug>.md" --round=1
+     # 优先解析插件根目录脚本（相对本技能为 ../../scripts/run_cli_review.mjs，或 ~/.gemini/config/plugins/swarm-forge/scripts/run_cli_review.mjs）
+     # 默认使用目标 CLI 的默认模型，或按用户显式配置追加 --model=<verified-slug>（严禁写死未验证短名）
+     node "<resolved-plugin-root>/scripts/run_cli_review.mjs" --repo="<repo>" --cli=codex --spec=".agents/specs/<slug>.md" --round=1
+     node "<resolved-plugin-root>/scripts/run_cli_review.mjs" --repo="<repo>" --cli=claude --spec=".agents/specs/<slug>.md" --round=1
      ```
-   - 若外部 CLI 执行报错或超时，自动无缝降级到 `fallbackModel`（如 `gemini-4-carbon-high`）兜底，保证流水线永不中断。
+   - **环境与安全注意事项**：
+     - **Standalone `npx skills` 降级**：若仅通过 `npx skills` 单独安装了 `skills/` 而缺少插件根 `scripts/run_cli_review.mjs`，自动降级为 Mode A 或 Mode B 原生审查并提示用户；
+     - **Terminal Sandbox 与网络权限**：外部 CLI 需访问宿主机 CLI 凭证与外网，在 Antigravity 默认无网 Terminal Sandbox 下会被拦截，需按审批流程在沙箱外执行或自动降级回 `fallbackModel`；
+     - **只读边界提醒**：`codex` / `claude` 支持 CLI 级只读模式，而 `opencode` / `gemini` 依赖提示词级只读约束——外部 CLI 返回后必须检查 `git status` 确认未意外改写工作树。
 
-*(注：若当前技能列表中存在内置 `swarm_narrator` 或 `swarm_monitor`，按内置 `swarm` 技能要求一并添加 `narrator` / `monitor`；若某模型报额度耗尽，使用 `swarm{action:"model"}` 切换同档可用模型并告知用户。)*
+*(注：若某模型报额度或容量耗尽，按规则汇报受限模型，经确认后使用 `swarm{action:"model"}` 切换同档可用模型，不要直接 `kill` 重建。)*
 
 ---
 
@@ -50,50 +58,52 @@ description: >-
 
 1. 用 `swarm{action: "title", title: "<简短任务名>"}` 命名蜂巢。
 2. **文件所有权硬隔离**：按不重叠的文件/模块边界切分 `author-*`（严禁两个 Author 改同一批文件！）。
-   - 若你在 `grill-spec` 阶段已完全摸清需复用的组件和文件边界，首回合可直接同时添加 `author-*`、`reviewer`、`wiki`；
-   - 若项目较大、复用关系尚未完全摸清，首回合先添加 `scout`、`reviewer`、`wiki`（或让 `author-*` 等待 `scout` 的复用清单 `#seq`）。
-3. **每个 Worker 的 `brief` 必须采用标准化 6 字段契约**（Worker 看不到主对话历史，自由发挥极易漏边界！），严格按以下极简结构派单：
+   - 若 `grill-spec` 或现有 `.agents/wiki/` 已摸清复用组件与文件边界，**直接跳过 `scout`**，首回合即添加 `author-*`、`reviewer`、`wiki`；
+   - 仅当仓库较大、复用关系尚不明晰时，才先加 `scout`（让 `author-*` 依赖 `scout` 的清单 `#seq`）。
+3. **每个 `author-*` 的 `brief` 必须采用标准化 6 字段契约**（明确写出 `workspace` 模式对应的移交对象，防止合入死锁）：
 
    ```text
    JOB: <一句话说明独占任务目标>
-   INPUT & OWNED FILES: <契约 .agents/specs/<slug>.md、必读 .agents/wiki/PITFALLS.md、必读 arch-best-practices 对应单篇 reference，以及独占可修改文件>
-   REUSE & NEVER: <必须复用的现有组件/变体；严禁新建重复组件、严禁留新旧两套并存 API、严禁在实施阶段跑全量 tsc/全仓测试>
-   DONE WELL: <先定核心数据结构与判别联合类型；PGSQL 零 N+1/外键必索引；Loading/Empty/Error/Normal 四态齐全；本领域局部单测通过（超时 <= 30s）>
-   HANDOFF: <完成后直接 @reviewer 贴出 git diff 摘要与局部单测结果（标明 Round 1/2）>
-   ESCALATE IF: <发现需求契约矛盾、架构草图无法自洽需推倒重来，或返修满 2 轮仍未过时，停止盲改并 @coordinator>
+   INPUT & OWNED FILES: <契约 .agents/specs/<slug>.md、必读 .agents/wiki/PITFALLS.md、按栈选读的 arch-best-practices reference，以及独占可修改文件>
+   REUSE & NEVER: <必须复用的现有组件/模块；严禁新建重复组件、严禁留内部新旧双轨 API、严禁修改共享边界文件（index.ts/schema.ts/package.json 若未分配给你）、严禁跑全仓慢测试/全量构建>
+   DONE WELL: <先定数据结构与判别联合；遵守对应技术栈红线；边界与四态齐全；提交前通过受影响范围的局部类型检查/Lint 与本领域局部单测（硬超时 <= 30s）>
+   HANDOFF: <若使用 workspace:"share"：完成清晰 commit 后 @coordinator 汇报分支名与提交摘要请求合入主工作区（严禁直接 @reviewer！）；若使用 workspace:"inherit"：完成后直接 @reviewer 贴出改动摘要与局部验证结果（标明 Round 1/2）>
+   ESCALATE IF: <发现需求契约矛盾、需修改非独占共享文件、或返修满 2 轮仍未过时，停止盲改并 @coordinator>
    ```
 
 4. 首回合向用户发 2~3 行简短启动说明，末尾单独一行放 `open_board` 面板入口，结束回合等待唤醒。
 
-### Phase 2：增量编码 + 仅本领域极速局部验证（消除重复测试开销！）
+### Phase 2：增量编码 + 局部快检 + 显式合入交接（彻底杜绝 Merge Handoff 死锁！）
 
-为避免多个 `author-*` 与后续 `reviewer` 反复全量跑 `tsc` 和测试拖垮机器，严格执行**两级有界验证**：
-1. **`author-*` 严禁跑全仓测试套件或重型全量构建**！
-2. **仅跑本领域（DDD Slice）定点测试**：若修改的是带核心业务规则的领域服务/工具函数，只针对当前改动目录或测试文件运行局部测试，且**必须附带硬超时（`<= 30s`）**，例如：
-   `npx vitest run src/modules/<domain>/ --testTimeout=10000`（无单测的纯样式/文案微调免跑测试，交由终审统一把关）。
-3. 若使用 `workspace: "share"`，在各自工作区完成清晰 Commit 并在面板报出分支/提交信息后直接移交 `@reviewer`。
+1. **两级有界验证（避免低级编译错误浪费 Round 1）**：
+   - `author-*` **禁止**跑全仓慢测试套件或重型全量生产构建；
+   - 但 `author-*` **必须**在移交前执行**受影响范围的快速自检**（硬超时 `<= 30s`）：
+     - 局部类型检查/Lint：针对当前改动所属包或文件运行项目实际的 `typecheck` / `tsc --noEmit`（或 lint）以拦截基础语法与类型错误；
+     - 局部领域单测：识别 `package.json` 真实测试命令（`vitest` / `jest` / `node --test` 等），只跑当前改动目录或直接关联测试文件（纯样式/文案微调免跑单测）。
+2. **明确合入所有权（区分 `share` 与 `inherit`）**：
+   - **当 `author-*` 使用 `workspace: "share"`**：
+     1. 每个 Author 在独立工作副本完成清晰 Commit 后，**向 `@coordinator` 汇报分支/提交信息并请求合入**（绝不绕过主控直接唤醒 `@reviewer`！因为 `reviewer` 运行在 `inherit` 主工作区且严格只读）；
+     2. **`@coordinator` 负责合入与冲突仲裁**：主控按序将各 Author 分支干净合入主工作区，并对共享汇合文件（如 `index.ts` barrel 导出、`schema.ts`、`package.json`、路由注册表）拥有唯一冲突解决权；
+     3. **仅在所有分支合入完毕且工作区冲突清零后**，由 `@coordinator` 唤醒 `@reviewer` 对已合入的集成工作树启动 Phase 3。
+   - **当 `author-*` 使用 `workspace: "inherit"`**（单作者或完全不重叠的轻量改动）：改动已直接在主工作区生效，Author 完成局部快检后可直接点对点 `@reviewer`。
 
 ### Phase 3：唯一一次有界集成测试 + 独立对抗式 Review（最多 2 轮熔断）
 
-1. **合入与有界集成门禁（只跑 1 次，限范围 + 限超时！）**：
-   - 若多 Author 使用了 `workspace: "share"`，先将各分支干净合入集成工作区；
-   - 由 `reviewer` 统一执行 **唯一一次** 类型检查与**按影响面收敛（Affected Scope）的测试**，**严禁无边界一把梭跑全仓慢测试/E2E**，命令必须设超时上限（`60s~90s`）：
-     - 类型检查：`npx tsc --noEmit`（Monorepo 优先只跑受影响包 `pnpm --filter ...[HEAD~1] typecheck`）；
-     - 影响面测试：利用 `.agents/wiki/_generated/graph.json` 的 `importedBy` 或测试框架增量能力只测受波及范围（如 `npx vitest related <changed-files> --run` 或 `pnpm --filter ...[HEAD~1] test`），若超时立即中止并收缩至直接调用方测试集。
-2. `reviewer`（默认 `claude-sonnet-5-5-high`，高危场景 `claude-opus-5-5-high`）加载 `strict-review` 与触及领域的 `arch-best-practices/references/*.md`，以异构模型视角逐项核查：
-   - **防造轮子与防双轨腐化**：是否私自新建重复组件，或留下了新旧两套并存 API？
-   - **软件工程与领域最佳实践**：是否存在浅模块纯透传、PGSQL 循环 N+1 / 漏外键索引 / `OFFSET` 深分页 / 事务内网络 IO、Redis 无 TTL 或循环读写、TS 松散可选包/裸 `as`？
-   - **完整四态与证据制**：所有 `[Blocker]` / `[Major]` 必须指出确切 `文件:行号` 与触发失败的真实执行路径（拒绝无根据的主观挑刺）。
+1. **有界集成门禁（只跑 1 次，动态适配包管理器与 Diff 基准！）**：
+   - 先识别仓库真实包管理器（`pnpm` / `npm` / `yarn` / `bun`）与测试框架（读 `package.json`），**严禁硬编码 `vitest` 或 `pnpm --filter ...[HEAD~1]`**；
+   - 通过 `git status --short` + 工作区/暂存区 diff + 未追踪新文件（或分支 `git diff <merge-base>...HEAD`）确定真实改动文件集；
+   - `reviewer` 统一执行 **唯一一次** 类型检查与按影响面收敛的测试，设硬超时上限（`60s~90s`）：利用 `graph.json` 的 `importedBy` 或测试框架的关联测试模式（如 Vitest `related` / Jest `--findRelatedTests` / 目标测试目录）只测受波及范围，超时即中止并收缩范围。
+2. `reviewer`（按配置执行 Mode A / Mode B / Mode C）加载 `strict-review` 与改动实际触及的 `arch-best-practices/references/*.md`，以异构视角逐项核查（不适用维度按 N/A 等比例重分配权重）。
 3. **返修闭环、“质疑前提（Attack the Premise）”与最多 2 轮熔断**：
-   - **Round 1 未满 90 分（或含 Blocker/Major）**：`reviewer` 直接 `@author-*` 给出精确修复指令，`author-*` 修复后发 `Round 2/2` 复审；
-   - **Round 2 仍未满 90 分（触发熔断，严禁进入第 3 轮盲修！）**：`reviewer` 直接 `@coordinator [ESCALATE after 2 rounds]`。主控必须先执行 **Attack the Premise**——写出前两轮修复共同依赖的底层假设并检验该假设本身是否错误（若架构形状本身错了则推倒重画，不在烂底座上打补丁），随后将 `Hydrogen` 升级为 `Neon High` 收敛，或用 `ask_question` 请用户拍板。
-4. **达到 >= 90 分且有界集成验证全绿**：唤醒 `@wiki` 执行知识库与错题本同步。
+   - **Round 1 未过审（得分 `< 90` 或含 `[Blocker]`/`[Major]`）**：`reviewer` 直接 `@author-*` 给出实证修复指令；若 Author 在 `share` 模式修复，提交后仍经 `@coordinator` 合入再发 `Round 2/2` 复审（`inherit` 模式直接 `@reviewer` 复审）；
+   - **Round 2 仍未过审（触发熔断，严禁第 3 轮盲修！）**：`reviewer` 直接 `@coordinator [ESCALATE after 2 rounds]`。主控先执行 **Attack the Premise**——检视前两轮共同依赖的底层假设是否错误，再决定推倒重画、升级模型档位，或向用户确认取舍（优先 `ask_question`，不可用时纯文本提问）。
+4. **达到 `>= 90` 分、零 `[Blocker]`/`[Major]` 且有界集成验证全绿**：唤醒 `@wiki` 执行知识库与错题本同步。
 
 ### Phase 4：Wiki 与错题本增量回写，干净收尾
 
 1. `wiki` Worker 加载 `ts-repo-wiki` 技能：
-   - 运行 `scan_ts_graph.mjs` 更新 `.agents/wiki/_generated/` 组件变体表与模块图谱；
-   - 增量更新 `.agents/wiki/SYSTEM_PATTERNS.md` 或 `domains/<domain>.md` 中新增的组件变体/业务规则词条；
-   - **错题本根因沉淀与裁剪**：若本次面板记录中曾发生过 Review 打回（Round 1 未一次过），按 `- **[domain/topic]** Why: <机制根因> | Rule: <禁止 X -> 必须 Y>` 格式原位覆写同主键条目写入 `.agents/wiki/PITFALLS.md`（绝不记日期日志、绝不并存多套近似说法；若条目 > 20 条顺手执行一次冲突裁剪与过期规则淘汰，硬上限 30 条），完成后 `@coordinator` 汇报。
-2. 主控回收并 `kill` 已完成使命的临时工作区 Worker（确认改动已落地主工作区后再 `kill`！若启用了 `monitor` 先发 `[done] <summary>`）。
-3. **向用户简洁交付**：先给结论，列出复用/扩展了哪些既有组件、改了哪几个关键文件、验证与独立 Review 得分，控制在极简篇幅内。
+   - 运行 `scan_ts_graph.mjs` 更新 `.agents/wiki/_generated/`（含 `COMPONENT_INDEX.md`、`MODULE_GRAPH.md`、`graph.json`、`graph-viewer.html`）；
+   - 增量更新 `.agents/wiki/SYSTEM_PATTERNS.md` 或 `domains/<domain>.md`；
+   - 若面板中曾发生 Review 打回，按 `- **[domain/topic]** Why: <机制根因> | Rule: <禁止 X -> 必须 Y>` 原位覆写 `.agents/wiki/PITFALLS.md`（满 20 条执行裁剪，硬上限 30 条），完成后向 `@coordinator` 汇报。
+2. 主控确认所有分支/改动均已落地主工作区后，`kill` 已完成使命的临时 Worker（避免遗留未合入工作区被删除）。
+3. **向用户简洁交付**：先给结论，列出复用/扩展了哪些既有组件、改了哪几个关键文件、验证结果与独立 Review 得分，保持极简清晰。

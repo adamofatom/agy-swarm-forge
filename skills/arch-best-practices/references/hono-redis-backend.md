@@ -19,9 +19,13 @@
 - **命名空间规范**：统一使用冒号分层前缀与版本号，如 `app:v1:user:profile:${userId}`，严禁裸键名污染全局空间；生产代码**绝对禁止调用 `KEYS *`**（会阻塞 Redis 单线程），遍历必须用 `SCAN`。
 
 ### 2.2 热点 Key 防击穿与缓存穿透保护
-- **防穿透（恶意/高频查不存在的 ID）**：当 PostgreSQL 查不到记录时，往 Redis 写入短 TTL（如 30~60s）的空值哨兵 `NULL_SENTINEL`，避免每次请求直接打穿到数据库。
+- **防穿透（恶意/高频查不存在的 ID）**：当 PostgreSQL 查不到记录时，可往 Redis 写入短 TTL（如 30~60s）的空值哨兵 `NULL_SENTINEL`，避免重复打穿数据库。
+  - **防随机 ID 内存打爆（必读红线）**：若攻击者海量请求随机伪造 ID，无差别写入 `NULL_SENTINEL` 会迅速耗尽 Redis 内存（OOM）！必须先在边界做严格 ID 格式校验（UUID/ULID/合法范围）+ 接口限流 + 极短 TTL；面向公网的高 QPS 查库入口，应配合 **Bloom Filter** 或在独立缓存实例上启用 `allkeys-lru` 淘汰策略，避免污染核心状态数据。
 - **防击穿（高并发热点 Key 过期瞬间）**：对计算昂贵或高 QPS 的热点聚合查询，使用内存级 **Singleflight（进程内同 Key Promise 复用）** 或 Redis `SET lockKey token NX PX 5000` 互斥锁，确保同一时刻只有 1 个请求回源查 PostgreSQL，其余并发请求等待或返回旧值（Stale-While-Revalidate）。
-- **写后一致性**：优先采用 **“先写 PostgreSQL 成功后，再 `DEL` 删缓存”**（而非双写 `SET` 缓存，防止并发写乱序产生永久脏数据）。
+- **写后一致性（Cache-Aside 边界与兜底）**：优先采用 **“先写 PostgreSQL 成功后，再 `DEL` 删缓存”**（优于双写 `SET`，减少乱序覆盖），但须注意两个典型并发/故障边界：
+  1. **并发读旧值回填**：读请求 A 缓存未命中读到旧值后短暂挂起 $\rightarrow$ 写请求 B 更新 PG 并 `DEL` $\rightarrow$ A 恢复并将旧值写回 Redis；
+  2. **`DEL` 网络失败**：PG 已提交但 Redis `DEL` 报错，导致脏缓存滞留。
+  - **兜底措施**：所有缓存键必须带有限 TTL 作为最终安全网；对一致性敏感的数据结合**延迟双删**、带版本号的条件写或**事务发件箱（Outbox / CDC 异步重试删缓存）**；计费、权限、库存等强一致路径直接查 PostgreSQL，不走旁路缓存。
 
 ### 2.3 原子操作必须用 Lua 脚本或原生原子指令
 - 限流器（Rate Limiter）、库存预扣、分布式锁释放（校验 `GET key == myToken` 后再 `DEL`）严禁在 Node 侧拆成“先 `GET` 判断再 `SET/DEL`”两步网络请求——并发下必出竞态漏洞，必须使用单条原子命令或 `EVAL` Lua 脚本。

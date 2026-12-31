@@ -7,7 +7,7 @@
 ## 1. [CRITICAL] 彻底消灭 N+1 查询与多余往返（善用 PG 原生 `RETURNING` 与批量操作）
 
 1. **严禁循环查库**：**绝对禁止**在 `for` / `for...of` / `.map()` 循环体内调用任何 `db.select`、`db.insert`、`db.update`！
-   - 一对多/多对一优先用单次 `inArray` 批量拉取后在内存 `Map.groupBy` 组装，或使用显式 `leftJoin` / Drizzle Relational Queries（底层生成单条 SQL Lateral Join）。
+   - 一对多/多对一优先用单次 `inArray` 批量拉取后在内存用 `Map` 分组组装（注：`Map.groupBy` 需要 **Node.js >= 21 / ES2024** 及对应 `tsconfig` `lib`，旧版本环境请使用普通 `Map` 累加循环），或使用显式 `leftJoin` / Drizzle Relational Queries（底层生成单条 SQL Lateral Join）。
 2. **善用 PostgreSQL `RETURNING` 省掉写后二次查询**：
    - `INSERT`、`UPDATE`、`DELETE` 需要拿到变更后的字段或生成的主键时，直接链式调用 `.returning({ id: table.id, ... })`，**严禁写完再多发一条 `SELECT` 往返**！
 3. **批量 Upsert 合并**：
@@ -52,7 +52,7 @@ const upserted = await db
 4. **防索引失效红线**：
    - 复合索引遵循最左前缀（等值列在前，范围/排序列在后）；
    - 严禁在索引列套函数（如 `DATE_TRUNC('day', created_at) = ...`，改为范围常量 `created_at >= $1 AND created_at < $2`）；
-   - **慎用 `NOT IN (subquery)`**：在 PG 中一旦子查询结果含 `NULL`，整个 `NOT IN` 结果永远为空且难以走高效反连接——一律改用 **`NOT EXISTS`** 或 `<> ALL(...)`；
+   - **慎用 `NOT IN (subquery)`（且绝不要用 `<> ALL (subquery)` 替代！）**：在 SQL / PostgreSQL 中，`x <> ALL (subquery)` 与 `x NOT IN (subquery)` **逻辑完全等价**，一旦子查询结果含任意 `NULL`，两者结果都会直接为空且难以走高效反连接——一律改用 **`NOT EXISTS`** 或 **`LEFT JOIN ... WHERE rhs.key IS NULL`**；
    - 拒绝无脑 `SELECT *`（避免拉取 TOAST 大字段拖慢内存与网络）。
 
 ---
@@ -84,4 +84,5 @@ const upserted = await db
 3. **原子条件更新防并发写覆盖**：
    - 额度扣减、状态流转一律用单条带条件 `UPDATE ... SET credits = credits - $1 WHERE id = $2 AND credits >= $1 RETURNING credits`，严禁“先 `SELECT` 到内存算完再 `UPDATE`”。
 4. **生产大表零停机迁移（Safe DDL）**：
-   - 在百万行以上大表加索引必须用 `CREATE INDEX CONCURRENTLY`（注意不能包在事务块里）；加新 `NOT NULL` 列先设默认值或分步 `ADD CONSTRAINT ... NOT VALID` 再 `VALIDATE CONSTRAINT`，避免获取长时 `ACCESS EXCLUSIVE` 排他锁阻塞线上读写。
+   - 在百万行以上大表加索引必须用 `CREATE INDEX CONCURRENTLY`（PostgreSQL 禁止其运行在事务块内）。**Drizzle Kit 重要警告**：Drizzle Kit 默认会将单个迁移 SQL 文件整体包裹在 `BEGIN ... COMMIT` 事务中执行，直接把 `CREATE INDEX CONCURRENTLY` 放进标准迁移文件会在运行时报错失败——必须通过非事务迁移步骤、独立 DDL 脚本/人工 `psql` 窗口，或关闭该迁移文件事务包裹的自定义 Runner 执行；
+   - 加新 `NOT NULL` 列先设默认值或分步 `ADD CONSTRAINT ... NOT VALID` 再 `VALIDATE CONSTRAINT`，避免获取长时 `ACCESS EXCLUSIVE` 排他锁阻塞线上读写。

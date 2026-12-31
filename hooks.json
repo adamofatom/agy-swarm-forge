@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "./scripts/session_start.sh",
+        "command": "node ./scripts/session_start.mjs",
         "timeout": 5
       }
     ]

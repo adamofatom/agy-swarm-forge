@@ -4,7 +4,135 @@
  * (.agents/wiki/_generated/graph-viewer.html) from compactGraph data.
  */
 
-export function buildGraphViewerHtml({ repoName, compactGraph, moduleStats, moduleEdges }) {
+export function escHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function serializeSafeJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+/**
+ * Tarjan's Strongly Connected Components (SCC) cycle detector.
+ * Uses runtime edges (runtimeWeight > 0) when runtimeWeight is present,
+ * falling back to weight > 0 otherwise.
+ * Detects all cycles of length >= 2 (2-node, 3-node, N-node).
+ */
+export function detectModuleCycles(moduleEdges) {
+  const adj = new Map();
+  const runtimeEdgeList = [];
+
+  for (const e of moduleEdges) {
+    if (!e || !e.from || !e.to || e.from === e.to) continue;
+    const isRuntime = e.runtimeWeight !== undefined ? e.runtimeWeight > 0 : (e.weight ?? 1) > 0;
+    if (!isRuntime) continue;
+    runtimeEdgeList.push(e);
+    if (!adj.has(e.from)) adj.set(e.from, []);
+    if (!adj.has(e.to)) adj.set(e.to, []);
+    adj.get(e.from).push(e.to);
+  }
+
+  let index = 0;
+  const indices = new Map();
+  const lowlink = new Map();
+  const stack = [];
+  const onStack = new Set();
+  const sccs = [];
+
+  function strongConnect(v) {
+    indices.set(v, index);
+    lowlink.set(v, index);
+    index += 1;
+    stack.push(v);
+    onStack.add(v);
+
+    for (const w of adj.get(v) || []) {
+      if (!indices.has(w)) {
+        strongConnect(w);
+        lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w)));
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v), indices.get(w)));
+      }
+    }
+
+    if (lowlink.get(v) === indices.get(v)) {
+      const comp = [];
+      let w;
+      do {
+        w = stack.pop();
+        onStack.delete(w);
+        comp.push(w);
+      } while (w !== v);
+      if (comp.length >= 2) {
+        sccs.push(comp);
+      }
+    }
+  }
+
+  for (const node of adj.keys()) {
+    if (!indices.has(node)) {
+      strongConnect(node);
+    }
+  }
+
+  const nodeToScc = new Map();
+  sccs.forEach((comp, idx) => {
+    for (const n of comp) nodeToScc.set(n, idx);
+  });
+
+  const circularEdges = new Set();
+  const circularNodes = new Set();
+  for (const e of runtimeEdgeList) {
+    const sFrom = nodeToScc.get(e.from);
+    const sTo = nodeToScc.get(e.to);
+    if (sFrom !== undefined && sFrom === sTo) {
+      circularEdges.add(`${e.from}-->${e.to}`);
+      circularNodes.add(e.from);
+      circularNodes.add(e.to);
+    }
+  }
+
+  return {
+    cycleGroups: sccs,
+    circularEdges,
+    circularNodes
+  };
+}
+
+export function buildGraphViewerHtml({
+  repoName,
+  compactGraph,
+  moduleStats,
+  moduleEdges,
+  runtimeModuleEdges
+}) {
+  const normalizedEdges = [...moduleEdges.entries()].map(([key, val]) => {
+    const [from, to] = key.split('-->');
+    if (val && typeof val === 'object') {
+      return {
+        from,
+        to,
+        weight: val.weight ?? 0,
+        runtimeWeight: val.runtimeWeight ?? val.weight ?? 0
+      };
+    }
+    const weight = Number(val) || 0;
+    const runtimeWeight = runtimeModuleEdges instanceof Map
+      ? (runtimeModuleEdges.get(key) || 0)
+      : weight;
+    return { from, to, weight, runtimeWeight };
+  });
+
   const payload = {
     repoName,
     generatedAt: compactGraph.generatedAt,
@@ -16,23 +144,21 @@ export function buildGraphViewerHtml({ repoName, compactGraph, moduleStats, modu
       components: st.components,
       hooks: st.hooks
     })),
-    moduleEdges: [...moduleEdges.entries()].map(([key, weight]) => {
-      const [from, to] = key.split('-->');
-      return { from, to, weight };
-    }),
+    moduleEdges: normalizedEdges,
     importedBy: compactGraph.importedBy,
     files: compactGraph.files
   };
 
-  // Safe JSON embedding (prevent </script> injection)
-  const safeJson = JSON.stringify(payload).replace(/<\/script>/gi, '<\\/script>');
+  // Safe JSON embedding (blocks </script>, </script >, </script\n>, <!--, U+2028/U+2029)
+  const safeJson = serializeSafeJson(payload);
+  const safeTitle = escHtml(repoName);
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>${repoName} · Architecture Graph Viewer</title>
+<title>${safeTitle} · Architecture Graph Viewer</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
@@ -215,6 +341,19 @@ export function buildGraphViewerHtml({ repoName, compactGraph, moduleStats, modu
 const DATA = JSON.parse(document.getElementById('graph-data').textContent);
 const VARIANT_RE = /^(variant|variants|size|intent|tone|color|theme|mode|kind|type|status|appearance|shape|layout|align|placement|asChild|render\\w+|slot\\w*|icon\\w*|footer|header|extra)$/i;
 
+function escHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isVariantProp(p) {
+  return VARIANT_RE.test(p.name) || String(p.type || '').includes("'") || String(p.type || '').includes('"');
+}
+
 let currentView = 'topology';
 let searchQuery = '';
 let selectedModule = null;
@@ -224,14 +363,76 @@ let selectedFile = null;
 const allFilePaths = Object.keys(DATA.files).sort((a, b) => (DATA.importedBy[b]?.length || 0) - (DATA.importedBy[a]?.length || 0) || a.localeCompare(b));
 if (allFilePaths.length > 0) selectedFile = allFilePaths[0];
 
-// Detect circular module edges (A -> B and B -> A)
-const edgeSet = new Set(DATA.moduleEdges.map(e => e.from + '-->' + e.to));
-const circularEdges = new Set();
-for (const e of DATA.moduleEdges) {
-  if (edgeSet.has(e.to + '-->' + e.from)) {
-    circularEdges.add(e.from + '-->' + e.to);
+// Tarjan SCC cycle detection on runtime module edges (handles 2-node, 3-node, N-node cycles)
+function detectCycles(edges) {
+  const adj = new Map();
+  const runtimeEdges = [];
+  for (const e of edges) {
+    if (!e || !e.from || !e.to || e.from === e.to) continue;
+    const isRuntime = e.runtimeWeight !== undefined ? e.runtimeWeight > 0 : (e.weight ?? 1) > 0;
+    if (!isRuntime) continue;
+    runtimeEdges.push(e);
+    if (!adj.has(e.from)) adj.set(e.from, []);
+    if (!adj.has(e.to)) adj.set(e.to, []);
+    adj.get(e.from).push(e.to);
   }
+  let idx = 0;
+  const indices = new Map();
+  const lowlink = new Map();
+  const stack = [];
+  const onStack = new Set();
+  const sccs = [];
+
+  function strongConnect(v) {
+    indices.set(v, idx);
+    lowlink.set(v, idx);
+    idx += 1;
+    stack.push(v);
+    onStack.add(v);
+    for (const w of adj.get(v) || []) {
+      if (!indices.has(w)) {
+        strongConnect(w);
+        lowlink.set(v, Math.min(lowlink.get(v), lowlink.get(w)));
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v), indices.get(w)));
+      }
+    }
+    if (lowlink.get(v) === indices.get(v)) {
+      const comp = [];
+      let w;
+      do {
+        w = stack.pop();
+        onStack.delete(w);
+        comp.push(w);
+      } while (w !== v);
+      if (comp.length >= 2) sccs.push(comp);
+    }
+  }
+
+  for (const node of adj.keys()) {
+    if (!indices.has(node)) strongConnect(node);
+  }
+
+  const nodeToScc = new Map();
+  sccs.forEach((comp, i) => {
+    for (const n of comp) nodeToScc.set(n, i);
+  });
+
+  const circularEdges = new Set();
+  const circularNodes = new Set();
+  for (const e of runtimeEdges) {
+    const sf = nodeToScc.get(e.from);
+    const st = nodeToScc.get(e.to);
+    if (sf !== undefined && sf === st) {
+      circularEdges.add(e.from + '-->' + e.to);
+      circularNodes.add(e.from);
+      circularNodes.add(e.to);
+    }
+  }
+  return { cycleGroups: sccs, circularEdges, circularNodes };
 }
+
+const { cycleGroups, circularEdges, circularNodes } = detectCycles(DATA.moduleEdges);
 
 document.getElementById('repo-title').textContent = DATA.repoName;
 document.getElementById('meta-info').textContent = DATA.parser + ' · ' + (DATA.generatedAt || '').slice(0, 16).replace('T', ' ');
@@ -239,13 +440,15 @@ document.getElementById('meta-info').textContent = DATA.parser + ' · ' + (DATA.
 function renderStats() {
   const totalComps = Object.values(DATA.files).reduce((s, f) => s + (f.components?.length || 0), 0);
   const totalHooks = Object.values(DATA.files).reduce((s, f) => s + (f.hooks?.length || 0), 0);
-  const circCount = circularEdges.size / 2;
+  const circCount = cycleGroups.length;
   document.getElementById('stats-bar').innerHTML = [
-    '<span class="pill" style="background:var(--mint);color:var(--mint-ink);">📄 ' + DATA.totalFiles + ' 源码文件</span>',
+    '<span class="pill" style="background:var(--mint);color:var(--mint-ink);">📄 ' + Number(DATA.totalFiles || 0) + ' 源码文件</span>',
     '<span class="pill" style="background:var(--lav);color:var(--lav-ink);">🧩 ' + totalComps + ' UI 组件</span>',
     '<span class="pill" style="background:var(--sage);color:var(--sage-ink);">🪝 ' + totalHooks + ' Hooks</span>',
     '<span class="pill" style="background:var(--cream);color:var(--cream-ink);">📦 ' + DATA.modules.length + ' 模块</span>',
-    circCount > 0 ? '<span class="pill" style="background:var(--peach);color:var(--peach-ink);">⚠ ' + circCount + ' 处模块双向循环依赖</span>' : '<span class="pill" style="background:var(--sage);color:var(--sage-ink);">✓ 零模块循环依赖</span>'
+    circCount > 0
+      ? '<span class="pill" style="background:var(--peach);color:var(--peach-ink);">⚠ ' + circCount + ' 处模块循环依赖 (' + circularNodes.size + ' 模块)</span>'
+      : '<span class="pill" style="background:var(--sage);color:var(--sage-ink);">✓ 零模块循环依赖</span>'
   ].join('');
 }
 
@@ -258,6 +461,67 @@ function getBucket(rel) {
   }
   if ((p[0] === 'src' || p[0] === 'app') && p.length >= 3) return p[0] + '/' + p[1];
   return p.length >= 2 ? p[0] : 'root';
+}
+
+function drawTopologyEdges() {
+  const wrap = document.getElementById('topo-wrap');
+  const svg = document.getElementById('topo-svg');
+  if (!wrap || !svg) return;
+  const wr = wrap.getBoundingClientRect();
+  svg.setAttribute('width', wrap.scrollWidth + 100);
+  svg.setAttribute('height', wrap.scrollHeight);
+
+  const pos = {};
+  wrap.querySelectorAll('.mod-card').forEach(el => {
+    const r = el.getBoundingClientRect();
+    pos[el.getAttribute('data-mod')] = {
+      x: r.left - wr.left, y: r.top - wr.top, w: r.width, h: r.height
+    };
+  });
+
+  const lines = [];
+  for (const e of DATA.moduleEdges) {
+    const a = pos[e.from], b = pos[e.to];
+    if (!a || !b) continue;
+    const isCirc = circularEdges.has(e.from + '-->' + e.to);
+    const isTypeOnly = e.runtimeWeight !== undefined && e.runtimeWeight === 0;
+    const active = !selectedModule || e.from === selectedModule || e.to === selectedModule;
+    const opacity = active ? (isCirc ? 0.9 : (isTypeOnly ? 0.35 : 0.65)) : 0.10;
+    const stroke = isCirc ? '#E11D48' : (e.from === selectedModule ? '#0EA5E9' : '#64748B');
+    const sw = Math.min(5, 1.5 + Math.log2((e.weight || 1) + 1));
+
+    const sameColumn = Math.abs(a.x - b.x) < 10;
+    let x1, y1, x2, y2, c1x, c2x, mx, my;
+    if (sameColumn) {
+      x1 = a.x + a.w;
+      y1 = a.y + a.h / 2;
+      x2 = b.x + b.w;
+      y2 = b.y + b.h / 2;
+      const bow = Math.min(96, 36 + Math.abs(y2 - y1) * 0.2);
+      c1x = x1 + bow;
+      c2x = x2 + bow;
+      mx = 0.125 * x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * x2;
+      my = (y1 + y2) / 2;
+    } else {
+      x1 = a.x + (a.x < b.x ? a.w : 0);
+      y1 = a.y + a.h / 2;
+      x2 = b.x + (a.x < b.x ? 0 : b.w);
+      y2 = b.y + b.h / 2;
+      const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
+      c1x = a.x < b.x ? x1 + dx : x1 - dx;
+      c2x = a.x < b.x ? x2 - dx : x2 + dx;
+      mx = (x1 + x2) / 2;
+      my = (y1 + y2) / 2 - 4;
+    }
+
+    const dashAttr = isCirc ? ' stroke-dasharray="6 4"' : (isTypeOnly ? ' stroke-dasharray="3 3"' : '');
+    lines.push('<path d="M' + x1 + ',' + y1 + ' C' + c1x + ',' + y1 + ' ' + c2x + ',' + y2 + ' ' + x2 + ',' + y2 + '" fill="none" stroke="' + stroke + '" stroke-width="' + sw.toFixed(1) + '" stroke-opacity="' + opacity + '"' + dashAttr + '/>');
+    if (active) {
+      lines.push('<rect x="' + (mx - 13) + '" y="' + (my - 10) + '" width="26" height="18" rx="9" fill="' + (isCirc ? '#FCE1E4' : '#FFFFFF') + '" stroke="' + stroke + '" stroke-width="1"/>');
+      lines.push('<text x="' + mx + '" y="' + (my + 3) + '" text-anchor="middle" font-size="10" font-weight="700" fill="' + stroke + '">' + Number(e.weight || 0) + '</text>');
+    }
+  }
+  svg.innerHTML = lines.join('');
 }
 
 function renderTopology() {
@@ -308,11 +572,12 @@ function renderTopology() {
         list.sort((a, b) => (inDeg[b.name] + outDeg[b.name]) - (inDeg[a.name] + outDeg[a.name])).map(m => {
           const isSel = selectedModule === m.name;
           const isDim = selectedModule && !connectedSet.has(m.name);
-          const hasCirc = [...circularEdges].some(k => k.startsWith(m.name + '-->'));
-          return '<div class="mod-card ' + (isSel ? 'selected' : '') + (isDim ? ' dim' : '') + '" data-mod="' + m.name + '">' +
+          const hasCirc = circularNodes.has(m.name);
+          const safeMod = escHtml(m.name);
+          return '<div class="mod-card ' + (isSel ? 'selected' : '') + (isDim ? ' dim' : '') + '" data-mod="' + safeMod + '">' +
             '<div class="mod-body">' +
-              '<div class="mod-name mono">' + m.name + (hasCirc ? ' <span style="color:#BE123C;">⚠</span>' : '') + '</div>' +
-              '<div class="mod-meta"><span>📄 ' + m.files + '</span><span>🧩 ' + m.components + '</span><span>🪝 ' + m.hooks + '</span></div>' +
+              '<div class="mod-name mono">' + safeMod + (hasCirc ? ' <span style="color:#BE123C;">⚠</span>' : '') + '</div>' +
+              '<div class="mod-meta"><span>📄 ' + Number(m.files || 0) + '</span><span>🧩 ' + Number(m.components || 0) + '</span><span>🪝 ' + Number(m.hooks || 0) + '</span></div>' +
             '</div>' +
             '<div class="mod-rib" style="background:' + colRibs[ci][0] + ';color:' + colRibs[ci][1] + ';">' +
               '<span>入度 ' + (inDeg[m.name] || 0) + '</span><span>出度 ' + (outDeg[m.name] || 0) + '</span>' +
@@ -328,50 +593,7 @@ function renderTopology() {
     };
   });
 
-  // Draw crisp cubic Bezier SVG edges between module cards
-  requestAnimationFrame(() => {
-    const wrap = document.getElementById('topo-wrap');
-    const svg = document.getElementById('topo-svg');
-    if (!wrap || !svg) return;
-    const wr = wrap.getBoundingClientRect();
-    svg.setAttribute('width', wrap.scrollWidth);
-    svg.setAttribute('height', wrap.scrollHeight);
-
-    const pos = {};
-    wrap.querySelectorAll('.mod-card').forEach(el => {
-      const r = el.getBoundingClientRect();
-      pos[el.getAttribute('data-mod')] = {
-        x: r.left - wr.left, y: r.top - wr.top, w: r.width, h: r.height
-      };
-    });
-
-    const lines = [];
-    for (const e of DATA.moduleEdges) {
-      const a = pos[e.from], b = pos[e.to];
-      if (!a || !b) continue;
-      const isCirc = circularEdges.has(e.from + '-->' + e.to);
-      const active = !selectedModule || e.from === selectedModule || e.to === selectedModule;
-      const opacity = active ? (isCirc ? 0.9 : 0.65) : 0.10;
-      const stroke = isCirc ? '#E11D48' : (e.from === selectedModule ? '#0EA5E9' : '#64748B');
-      const sw = Math.min(5, 1.5 + Math.log2(e.weight + 1));
-
-      const x1 = a.x + (a.x <= b.x ? a.w : 0);
-      const y1 = a.y + a.h / 2;
-      const x2 = b.x + (a.x <= b.x ? 0 : b.w);
-      const y2 = b.y + b.h / 2;
-      const dx = Math.max(48, Math.abs(x2 - x1) * 0.45);
-      const c1x = a.x <= b.x ? x1 + dx : x1 - dx;
-      const c2x = a.x <= b.x ? x2 - dx : x2 + dx;
-
-      lines.push('<path d="M' + x1 + ',' + y1 + ' C' + c1x + ',' + y1 + ' ' + c2x + ',' + y2 + ' ' + x2 + ',' + y2 + '" fill="none" stroke="' + stroke + '" stroke-width="' + sw.toFixed(1) + '" stroke-opacity="' + opacity + '"' + (isCirc ? ' stroke-dasharray="6 4"' : '') + '/>');
-      if (active) {
-        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2 - 4;
-        lines.push('<rect x="' + (mx - 13) + '" y="' + (my - 10) + '" width="26" height="18" rx="9" fill="' + (isCirc ? '#FCE1E4' : '#FFFFFF') + '" stroke="' + stroke + '" stroke-width="1"/>');
-        lines.push('<text x="' + mx + '" y="' + (my + 3) + '" text-anchor="middle" font-size="10" font-weight="700" fill="' + stroke + '">' + e.weight + '</text>');
-      }
-    }
-    svg.innerHTML = lines.join('');
-  });
+  requestAnimationFrame(drawTopologyEdges);
 }
 
 function renderBlast() {
@@ -391,30 +613,31 @@ function renderBlast() {
   canvas.innerHTML = '<div class="blast-grid">' +
     '<div class="blast-col"><div class="col-label">⬅ 上游调用方 / 爆炸半径 (' + callers.length + ')</div>' +
       (callers.length === 0 ? '<div class="insp-card" style="color:var(--muted);font-size:13px;">无上游直接引用（叶子入口文件）</div>' :
-        callers.map(c => '<div class="file-chip mono" data-file="' + c + '"><span>' + c + '</span><span style="color:var(--mint-ink);">→</span></div>').join('')) +
+        callers.map(c => '<div class="file-chip mono" data-file="' + escHtml(c) + '"><span>' + escHtml(c) + '</span><span style="color:var(--mint-ink);">→</span></div>').join('')) +
     '</div>' +
 
     '<div class="blast-col"><div class="col-label">🎯 当前聚焦文件</div>' +
       '<div class="focus-card">' +
         '<div style="padding:18px 20px;">' +
-          '<div class="mono" style="font-size:16px;font-weight:800;word-break:break-all;margin-bottom:10px;">' + selectedFile + '</div>' +
+          '<div class="mono" style="font-size:16px;font-weight:800;word-break:break-all;margin-bottom:10px;">' + escHtml(selectedFile) + '</div>' +
           '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">' +
             '<span class="pill" style="background:var(--peach);color:var(--peach-ink);">被引用 ' + callers.length + ' 次</span>' +
             '<span class="pill" style="background:var(--mint);color:var(--mint-ink);">依赖 ' + deps.length + ' 个文件</span>' +
           '</div>' +
           (rec.components?.length ? '<div style="margin-bottom:12px;"><div class="insp-title">UI 组件与变体</div>' + rec.components.map(c => {
-            const propsHtml = (c.props || []).map(p => '<span class="prop-chip mono ' + (VARIANT_RE.test(p.name) || p.type.includes("'") ? 'variant' : '') + '">' + p.name + (p.optional ? '?' : '') + ': ' + p.type + '</span>').join('');
-            return '<div style="margin-bottom:8px;"><b class="mono">' + c.name + '</b><div>' + (propsHtml || '<span style="font-size:12px;color:var(--muted);">无显式 Props</span>') + '</div></div>';
+            const visibleProps = (c.props || []).filter(p => p.name !== '$type');
+            const propsHtml = visibleProps.map(p => '<span class="prop-chip mono ' + (isVariantProp(p) ? 'variant' : '') + '">' + escHtml(p.name) + (p.optional ? '?' : '') + ': ' + escHtml(p.type) + '</span>').join('');
+            return '<div style="margin-bottom:8px;"><b class="mono">' + escHtml(c.name) + '</b><div>' + (propsHtml || '<span style="font-size:12px;color:var(--muted);">无显式 Props</span>') + '</div></div>';
           }).join('') + '</div>' : '') +
-          (rec.hooks?.length ? '<div style="margin-bottom:10px;"><div class="insp-title">Hooks</div>' + rec.hooks.map(h => '<span class="prop-chip mono" style="background:var(--sage);color:var(--sage-ink);">' + h + '</span>').join('') + '</div>' : '') +
+          (rec.hooks?.length ? '<div style="margin-bottom:10px;"><div class="insp-title">Hooks</div>' + rec.hooks.map(h => '<span class="prop-chip mono" style="background:var(--sage);color:var(--sage-ink);">' + escHtml(h) + '</span>').join('') + '</div>' : '') +
         '</div>' +
-        '<div class="mod-rib" style="background:var(--mint);color:var(--mint-ink);"><span>模块：' + getBucket(selectedFile) + '</span><span>点击左右节点可继续追踪</span></div>' +
+        '<div class="mod-rib" style="background:var(--mint);color:var(--mint-ink);"><span>模块：' + escHtml(getBucket(selectedFile)) + '</span><span>点击左右节点可继续追踪</span></div>' +
       '</div>' +
     '</div>' +
 
     '<div class="blast-col"><div class="col-label">下游依赖文件 (' + deps.length + ') ➡</div>' +
       (deps.length === 0 ? '<div class="insp-card" style="color:var(--muted);font-size:13px;">无内部源码依赖（纯底座模块）</div>' :
-        deps.map(d => '<div class="file-chip mono" data-file="' + d + '"><span>' + d + '</span><span style="color:var(--lav-ink);">→</span></div>').join('')) +
+        deps.map(d => '<div class="file-chip mono" data-file="' + escHtml(d) + '"><span>' + escHtml(d) + '</span><span style="color:var(--lav-ink);">→</span></div>').join('')) +
     '</div>' +
   '</div>';
 
@@ -430,8 +653,9 @@ function renderComponents() {
   for (const [rel, rec] of Object.entries(DATA.files)) {
     const fanIn = DATA.importedBy[rel]?.length || 0;
     for (const c of (rec.components || [])) {
-      const hay = (c.name + ' ' + rel + ' ' + (c.props || []).map(p => p.name + ' ' + p.type).join(' ')).toLowerCase();
-      if (!q || hay.includes(q)) items.push({ name: c.name, rel, fanIn, props: c.props || [] });
+      const visibleProps = (c.props || []).filter(p => p.name !== '$type');
+      const hay = (c.name + ' ' + rel + ' ' + visibleProps.map(p => p.name + ' ' + p.type).join(' ')).toLowerCase();
+      if (!q || hay.includes(q)) items.push({ name: c.name, rel, fanIn, props: visibleProps });
     }
   }
   items.sort((a, b) => b.fanIn - a.fanIn || a.name.localeCompare(b.name));
@@ -442,18 +666,18 @@ function renderComponents() {
   }
 
   canvas.innerHTML = '<div class="comp-grid">' + items.map(it => {
-    const vProps = it.props.filter(p => VARIANT_RE.test(p.name) || p.type.includes("'"));
+    const vProps = it.props.filter(p => isVariantProp(p));
     const oProps = it.props.filter(p => !vProps.includes(p)).slice(0, 5);
-    return '<div class="comp-card" data-file="' + it.rel + '">' +
+    return '<div class="comp-card" data-file="' + escHtml(it.rel) + '">' +
       '<div style="padding:18px 20px;">' +
         '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">' +
-          '<b class="mono" style="font-size:18px;">' + it.name + '</b>' +
+          '<b class="mono" style="font-size:18px;">' + escHtml(it.name) + '</b>' +
           '<span class="pill" style="background:var(--cream);color:var(--cream-ink);">复用 ' + it.fanIn + ' 次</span>' +
         '</div>' +
-        '<div class="mono" style="font-size:12px;color:var(--muted);margin-bottom:10px;word-break:break-all;">' + it.rel + '</div>' +
+        '<div class="mono" style="font-size:12px;color:var(--muted);margin-bottom:10px;word-break:break-all;">' + escHtml(it.rel) + '</div>' +
         '<div>' +
-          vProps.map(p => '<span class="prop-chip variant mono">' + p.name + (p.optional ? '?' : '') + ': ' + p.type + '</span>').join('') +
-          oProps.map(p => '<span class="prop-chip mono">' + p.name + '</span>').join('') +
+          vProps.map(p => '<span class="prop-chip variant mono">' + escHtml(p.name) + (p.optional ? '?' : '') + ': ' + escHtml(p.type) + '</span>').join('') +
+          oProps.map(p => '<span class="prop-chip mono">' + escHtml(p.name) + '</span>').join('') +
         '</div>' +
       '</div>' +
       '<div class="mod-rib" style="background:var(--lav);color:var(--lav-ink);"><span>点击查看爆炸半径</span><span>→</span></div>' +
@@ -476,17 +700,30 @@ function renderInspector() {
   let modFilesHtml = '';
   if (selectedModule) {
     const mFiles = allFilePaths.filter(p => getBucket(p) === selectedModule);
-    modFilesHtml = '<div class="insp-card"><div class="insp-title">📦 模块内文件 (' + selectedModule + ' · ' + mFiles.length + ')</div>' +
+    const modPrefix = selectedModule + '/';
+    modFilesHtml = '<div class="insp-card"><div class="insp-title">📦 模块内文件 (' + escHtml(selectedModule) + ' · ' + mFiles.length + ')</div>' +
       '<div style="display:flex;flex-direction:column;gap:6px;max-height:260px;overflow-y:auto;">' +
-      mFiles.map(f => '<div class="file-chip mono" style="padding:7px 10px;font-size:12px;" data-jump="' + f + '"><span>' + f.replace(selectedModule + '/', '') + '</span><span style="color:var(--muted);">' + (DATA.importedBy[f]?.length || 0) + '</span></div>').join('') +
+      mFiles.map(f => {
+        const displayName = f.startsWith(modPrefix) ? f.slice(modPrefix.length) : f;
+        return '<div class="file-chip mono" style="padding:7px 10px;font-size:12px;" data-jump="' + escHtml(f) + '"><span>' + escHtml(displayName) + '</span><span style="color:var(--muted);">' + (DATA.importedBy[f]?.length || 0) + '</span></div>';
+      }).join('') +
+      '</div></div>';
+  }
+
+  let cycleHtml = '';
+  if (cycleGroups.length > 0) {
+    cycleHtml = '<div class="insp-card"><div class="insp-title">⚠ 检测到的循环依赖组 (' + cycleGroups.length + ')</div>' +
+      '<div style="display:flex;flex-direction:column;gap:6px;">' +
+      cycleGroups.map(grp => '<div class="mono" style="font-size:12px;color:var(--peach-ink);background:var(--peach);padding:6px 10px;border-radius:10px;word-break:break-all;">' + grp.map(escHtml).join(' ⇄ ') + '</div>').join('') +
       '</div></div>';
   }
 
   insp.innerHTML =
+    cycleHtml +
     modFilesHtml +
     '<div class="insp-card"><div class="insp-title">🔥 高频核心底座 (Top Fan-In)</div>' +
       '<div style="display:flex;flex-direction:column;gap:7px;">' +
-      topHubs.map(f => '<div class="file-chip mono" style="padding:8px 11px;font-size:12px;' + (f === selectedFile ? 'border-color:#0EA5E9;background:#F0F9FF;' : '') + '" data-jump="' + f + '"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + f + '</span><span class="pill" style="background:var(--mint);color:var(--mint-ink);padding:2px 8px;">' + (DATA.importedBy[f]?.length || 0) + '</span></div>').join('') +
+      topHubs.map(f => '<div class="file-chip mono" style="padding:8px 11px;font-size:12px;' + (f === selectedFile ? 'border-color:#0EA5E9;background:#F0F9FF;' : '') + '" data-jump="' + escHtml(f) + '"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + escHtml(f) + '</span><span class="pill" style="background:var(--mint);color:var(--mint-ink);padding:2px 8px;">' + (DATA.importedBy[f]?.length || 0) + '</span></div>').join('') +
       '</div></div>';
 
   insp.querySelectorAll('[data-jump]').forEach(el => {
@@ -514,8 +751,33 @@ function renderAll() {
 document.querySelectorAll('.tab').forEach(btn => {
   btn.onclick = () => { currentView = btn.getAttribute('data-view'); syncTabs(); renderAll(); };
 });
-document.getElementById('search').addEventListener('input', e => { searchQuery = e.target.value.trim(); renderAll(); });
-document.getElementById('reset-btn').onclick = () => { selectedModule = null; searchQuery = ''; document.getElementById('search').value = ''; renderAll(); };
+
+let searchTimer = null;
+document.getElementById('search').addEventListener('input', e => {
+  const val = e.target.value.trim();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    searchQuery = val;
+    renderAll();
+  }, 120);
+});
+
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  if (currentView !== 'topology') return;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    requestAnimationFrame(drawTopologyEdges);
+  }, 100);
+});
+
+document.getElementById('reset-btn').onclick = () => {
+  selectedModule = null;
+  searchQuery = '';
+  clearTimeout(searchTimer);
+  document.getElementById('search').value = '';
+  renderAll();
+};
 
 renderAll();
 </script>

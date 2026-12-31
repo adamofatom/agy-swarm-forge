@@ -8,13 +8,13 @@ description: >-
 
 # 软件工程范式与开源标杆最佳实践（`arch-best-practices`）
 
-本技能解决“只照抄当前项目旧代码可能延续烂设计，而面对新框架又不知道业界最佳写法”的问题。采用**渐进式按需加载**：**不要一次性把所有 `references/` 全读进上下文**，只根据当前任务触及的技术面精准读取对应的 1~2 份参考手册。
+本技能解决“只照抄当前项目旧代码可能延续烂设计，而面对新框架又不知道业界最佳写法”的问题。采用**渐进式按需加载**：**不要一次性把所有 `references/` 全读进上下文**，且**仅当当前仓库实际使用对应技术栈时**才读取相应的细分参考手册（通用架构原则可跨项目参考，PGSQL/Drizzle、Hono/Redis、Next.js 手册仅限匹配栈）。
 
 ---
 
 ## 一、 永恒软件工程与领域范式路由表（按需必读）
 
-动工设计、编写核心代码或执行 `strict-review` 前，按触及领域读取对应手册：
+动工设计、编写核心代码或执行 `strict-review` 前，按实际触及领域读取对应手册：
 
 | 任务触及面 | 必读 Reference 手册 | 核心约束焦点 |
 | :--- | :--- | :--- |
@@ -31,20 +31,24 @@ description: >-
 
 ### Step 1：先核对当前精确版本的官方文档（若有 `context7` 优先调用）
 - 检查项目 `package.json` 中目标库的真实版本号；
-- 若当前环境已启用 `context7` MCP（`resolve-library-id` $\rightarrow$ `query-docs`），优先拉取对应版本的最新官方示例与 API 签名，杜绝幻觉出已废弃配置。
+- 若当前环境已启用 `context7` MCP（`resolve-library-id` $\rightarrow$ `query-docs`），优先拉取对应版本的最新官方示例与 API 签名，杜绝幻觉出已废弃配置；
+- **降级路径**：若 `context7` 不可用，直接查阅本地 `node_modules/<pkg>` 类型声明/README，或使用 `search_web` 检索对应版本的官方文档。
 
 ### Step 2：用量化筛选脚本从顶级生产开源仓“扒真经”
-运行本技能自带的高信噪比仓库检索脚本 [find_gold_repos.mjs](./scripts/find_gold_repos.mjs)（自动剔除 `awesome-*` 纯列表、`tutorial/demo/starter` 玩具仓和超 1 年停更项目，优先匹配活跃维护的生产级 TS 仓库）：
+运行本技能自带的高信噪比仓库检索脚本 [find_gold_repos.mjs](./scripts/find_gold_repos.mjs)（位于当前 `SKILL.md` 同级的 `scripts/find_gold_repos.mjs`；自动剔除 `awesome-*` 纯列表、`tutorial/demo/starter` 玩具仓和超 1 年停更项目，优先匹配活跃维护的生产级 TS 仓库）：
 
 ```bash
-node "<本技能目录>/scripts/find_gold_repos.mjs" "drizzle postgres cursor pagination"
-# 或指定同时在代码树中搜具体实现模式：
-node "<本技能目录>/scripts/find_gold_repos.mjs" "hono rate limit redis" --lang=TypeScript
+# 可选：在环境变量中设置标准 GITHUB_TOKEN 或 GH_TOKEN 以提升 GitHub API 速率上限
+node "<resolved-skill-dir>/scripts/find_gold_repos.mjs" "drizzle postgres cursor pagination"
+# 或指定语言过滤：
+node "<resolved-skill-dir>/scripts/find_gold_repos.mjs" "hono rate limit redis" --lang=TypeScript
 ```
 
+> **沙箱与离线降级提示**：`find_gold_repos.mjs` 需要访问外网 GitHub API，在 Antigravity 默认无网 Terminal Sandbox 下可能失败；遇到沙箱拦截、离线环境或 API 限流时，直接改用 `search_web` 检索标杆仓库官方文档/源码，或回归本技能内置的 `references/*.md` 手册。
+
 **标杆源码阅读准则**：
-1. **认准经过真实流量毒打的标杆仓**：TypeScript 全栈优先参考 `calcom/cal.com`、`dubinc/dub`、`triggerdotdev/trigger.dev`、`medusajs/medusa`、`plane-so/plane` 以及框架原厂官方仓（`honojs/hono`、`drizzle-team/drizzle-orm`、`vercel/next.js`）。
+1. **认准经过真实流量毒打的标杆仓**：TypeScript 全栈优先参考 `calcom/cal.com`、`dubinc/dub`、`triggerdotdev/trigger.dev`、`medusajs/medusa`、`makeplane/plane` 以及框架原厂官方仓（`honojs/hono`、`drizzle-team/drizzle-orm`、`vercel/next.js`）。
 2. **只读核心模块实现，不抄业务噪音**：通过 GitHub API / `search_web` 定位标杆仓里解决同类问题的 1~2 个核心文件，提炼其**数据结构定义、边界错误处理与并发/查询合并手法**。
 
 ### Step 3：复利沉淀回本地项目 Wiki
-一旦验证某套外部最佳实践适配当前仓库，在任务收尾时由 `wiki` 节点将其浓缩为 5~10 行项目规范写入 `.agents/wiki/SYSTEM_PATTERNS.md`，让后续所有会话直接享受复利，无需重复联网调研。
+一旦验证某套外部最佳实践适配当前仓库，在任务收尾时由 `wiki` 节点（或单代理）将其浓缩为 5~10 行项目规范写入 `.agents/wiki/SYSTEM_PATTERNS.md`，让后续所有会话直接享受复利，无需重复联网调研。

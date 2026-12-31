@@ -22,7 +22,7 @@ description: >-
 └── _generated/                   # 脚本自动生成（禁止手改，随时重跑覆盖）
     ├── COMPONENT_INDEX.md        # 导出组件、Props 类型、Variant/Union 变体清单 + Hooks/Utils 索引
     ├── MODULE_GRAPH.md           # 模块拓扑 Mermaid 图、高频核心基础件榜单（Hubs）、反向依赖查询
-    ├── graph.json                # 机器可读的符号与依赖边索引（供 grep / jq 秒查影响面）
+    ├── graph.json                # 机器可读的符号与依赖边索引（供内置搜索 / Node 跨平台脚本秒查影响面）
     └── graph-viewer.html         # 面向人类的零依赖离线交互式可视化看板（L1拓扑 / L2爆炸半径 / L3组件变体库）
 ```
 
@@ -33,23 +33,24 @@ description: >-
 在首次初始化仓库，或检测到项目 `.agents/swarm-forge.json` 与全局 `~/.gemini/config/swarm-forge.json` **均不存在**（或用户要求重新配置模型）时执行：
 
 1. **并行探测环境**：
-   - 运行本插件自带的环境探测脚本（位于插件根目录 `scripts/detect_env.mjs`），检测本机已安装的外部 Coding CLI（如 `codex`、`claude`、`opencode`、`gemini`、`aider` 等）：
+   - 运行本插件根目录的环境探测脚本（相对本技能路径为 `../../scripts/detect_env.mjs`，全局插件通常位于 `~/.gemini/config/plugins/swarm-forge/scripts/detect_env.mjs`），检测本机已安装的外部 Coding CLI（支持 `codex`、`claude`、`gemini`、`opencode`）：
      ```bash
-     node "<插件根目录>/scripts/detect_env.mjs" "<项目根目录绝对路径>"
+     node "<resolved-plugin-root>/scripts/detect_env.mjs" "<项目根目录绝对路径>"
      ```
-   - 同步调用 `swarm{action: "models", all: true}` 查看当前账号可用模型与剩余额度。
-2. **用 `ask_question` 弹出 3 个阶段模型自选框（首选项带 `(Recommended)`）**：
-   - **Q1 扫描与 Wiki 阶段（`scout` / `wiki`）**：默认 `(Recommended) Gemini 3.8 Flash (Medium)`（极速省额），可选 `Gemini 4 Hydrogen (Medium)`；
+     *(**Standalone `npx skills` 降级**：若仅单独安装了 `skills/` 导致根目录 `scripts/detect_env.mjs` 不存在，跳过该脚本，直接按 `swarm{action:"models"}` 配置原生模型，或按需用 `codex --version` / `claude --version` 手动探测本机 CLI。)*
+   - 同步调用 `swarm{action: "models", all: true}`（若当前会话已挂载 `swarm` 工具）核验当前账号真实可用模型，**不盲目假设硬编码 ID 存在**。
+2. **用 `ask_question` 弹出 3 个阶段模型自选框（首选项带 `(Recommended)`；若 `ask_question` 不可用则降级为纯文本编号提问等待确认）**：
+   - **Q1 扫描与 Wiki 阶段（`scout` / `wiki`）**：默认 `(Recommended) Gemini Helium (Medium) [gemini-helium-medium]`（极速省额），备选 `Gemini 4 Hydrogen (Medium/High)`；
    - **Q2 编码工兵阶段（`author-*`）**：默认 `(Recommended) 常规切片 Gemini 4 Hydrogen (High) + 核心攻坚 Gemini 4 Neon (High)`，可选全 `Gemini 4 Neon (High)` 或全 `Gemini 4 Hydrogen (High)`；
-   - **Q3 Review 终审阶段（`reviewer`，兼容不同订阅额度与交叉评审）**：
-     - `(Recommended) Antigravity 原生 Claude 5.5：日常 claude-sonnet-5-5-high，高危升级 claude-opus-5-5-high`
-     - `Antigravity 原生 Gemini 4 Carbon 兜底（省 Claude 额度）：日常 gemini-4-neon-high，高危/全量使用 gemini-4-carbon-high`
-     - **动态追加本机探测到的外部 Coding CLI 交叉评审选项**（仅列出 `detect_env.mjs` 实测存在的 CLI！例如：若装了 `codex`，提供 `本机 Codex CLI 交叉评审（连接 Astra / Sol，不消耗 Antigravity Claude 额度）`；若装了 `claude`，提供 `本机 Claude Code CLI 交叉评审（走本地独立订阅）`；若装了 `opencode` 等同样列出）。
+   - **Q3 Review 终审阶段（`reviewer`，兼容不同订阅/PAYG 额度与交叉评审；Neon/Carbon/Claude 5.5 需对应合规订阅或 PAYG 权限）**：
+     - `(Recommended) Mode A — Antigravity 原生 Claude 5.5：日常 claude-sonnet-5-5-high，高危升级 claude-opus-5-5-high（需合规订阅/PAYG）`
+     - `Mode B — Antigravity 原生纯 Gemini 异构终审（零 Claude 消耗）：统一使用 gemini-4-carbon-high（禁止与 authorCore 同为 neon）`
+     - **动态追加本机探测到的受支持外部 Coding CLI（Mode C）**（仅列出实测存在的 `codex` / `claude` / `gemini` / `opencode`；默认走目标 CLI 默认模型，或由用户显式填写已验证的 `--model` 标识，**严禁硬编码未验证短别名**）。
 3. **落盘配置文件**：将用户选择写入项目 `.agents/swarm-forge.json`（若用户选择全局生效则写入 `~/.gemini/config/swarm-forge.json`），结构示例：
    ```json
    {
-     "scout": "gemini-3.8-flash-medium",
-     "wiki": "gemini-3.8-flash-medium",
+     "scout": "gemini-helium-medium",
+     "wiki": "gemini-helium-medium",
      "authorSlice": "gemini-4-hydrogen-high",
      "authorCore": "gemini-4-neon-high",
      "reviewer": {
@@ -60,17 +61,17 @@ description: >-
      }
    }
    ```
-   *(若用户选了外部 Coding CLI，如 Codex CLI 接 Astra/Sol，则写为：`"reviewer": { "mode": "external-cli", "cli": "codex", "model": "astra", "runnerModel": "gemini-4-neon-medium", "fallbackModel": "gemini-4-carbon-high" }`)*
+   *(若用户选了 Mode C 外部 CLI，例如 Codex CLI，可省略 `"model"` 使用 CLI 默认模型或填写用户本机已验证模型名：`"reviewer": { "mode": "external-cli", "cli": "codex", "runnerModel": "gemini-4-neon-medium", "fallbackModel": "gemini-4-carbon-high" }`)*
 
 ### 1. 运行 AST 图谱扫描脚本（生成 `_generated/` 与初始化骨架）
 
-在目标工作区运行本技能自带的扫描脚本 [scan_ts_graph.mjs](./scripts/scan_ts_graph.mjs)（脚本位于当前 `SKILL.md` 同级的 `scripts/scan_ts_graph.mjs`；优先自动调用工作区 `node_modules/typescript` 的编译器 AST 解析，未安装依赖时自动降级为轻量解析）：
+仅在 **TypeScript / JavaScript 仓库**运行本技能自带的扫描脚本 [scan_ts_graph.mjs](./scripts/scan_ts_graph.mjs)（位于当前 `SKILL.md` 同级的 `scripts/scan_ts_graph.mjs`；需要 Node.js >= 18，优先动态加载工作区 `node_modules/typescript` 做完整 AST 解析，未安装时自动降级为正则解析）：
 
 ```bash
-node "<本技能目录>/scripts/scan_ts_graph.mjs" "<项目根目录绝对路径>"
+node "<resolved-skill-dir>/scripts/scan_ts_graph.mjs" "<项目根目录绝对路径>"
 ```
 
-脚本会在数秒内生成/刷新 `_generated/COMPONENT_INDEX.md`、`_generated/MODULE_GRAPH.md` 和 `_generated/graph.json`；若 `INDEX.md` 或 `SYSTEM_PATTERNS.md` 尚不存在，会自动创建初始模板（不会覆盖已有人工/AI 总结）。
+脚本会在数秒内生成/刷新 `_generated/COMPONENT_INDEX.md`、`_generated/MODULE_GRAPH.md`、`_generated/graph.json` 与 `_generated/graph-viewer.html`；若 `INDEX.md` 或 `SYSTEM_PATTERNS.md` 尚不存在，会自动创建初始模板（不会覆盖已有人工/AI 总结）。
 
 ### 2. 首次初始化语义层（仅当 `SYSTEM_PATTERNS.md` 仍为初始占位符时）
 
@@ -97,17 +98,21 @@ node "<本技能目录>/scripts/scan_ts_graph.mjs" "<项目根目录绝对路径
 
 ### 4. 可选：周度自我进化巡检（配合 Antigravity `/schedule`）
 
-若用户希望定期迭代团队规范，可建议创建每周一次的定时任务（运行在 `Gemini 4 Neon`）：读取 `.agents/wiki/PITFALLS.md` 中反复出现的最高频痛点，向用户提议 **唯一 1 条** 最具杠杆率的 `SYSTEM_PATTERNS.md` 或项目级 `.agents/rules/` 改进草案，待用户确认后生效。
+若用户希望定期迭代团队规范，可建议创建每周一次的定时任务（先用 `swarm{action:"models"}` 选定可用主力模型）：读取 `.agents/wiki/PITFALLS.md` 中反复出现的最高频痛点，向用户提议 **唯一 1 条** 最具杠杆率的 `SYSTEM_PATTERNS.md` 或项目级 `.agents/rules/` 改进草案，待用户确认后生效。
+- **降级路径**：若当前环境不支持 `/schedule`，改为人工按周触发一次“复盘 `.agents/wiki/PITFALLS.md` 并提议一条架构固化改进”的常规对话即可。
 
-## 人类可视化浏览支持（双模式）
+## 人类可视化浏览支持（双模式，含 CLI 降级）
 
-1. **离线交互式看板（零依赖、团队可共享）**：每次运行 `scan_ts_graph.mjs` 会自动生成 `.agents/wiki/_generated/graph-viewer.html`（支持 L1 三栏模块拓扑与循环依赖标红、L2 单文件上下游爆炸半径追踪、L3 组件变体画廊与实时搜索）。生成完成后直接给用户提供可点击的 `file://` 链接，浏览器双击即看。
-2. **对话内即时交互渲染（`generative_ui`）**：当用户在聊天中直接问“把当前项目的依赖图/组件关系可视化画给我看”时，读取 `.agents/wiki/_generated/graph.json`，激活 Antigravity 内置的 `generative_ui` 技能，在对话流内即时渲染一个交互式模块拓扑与爆炸半径小组件，同时附上 `graph-viewer.html` 完整离线版链接。
+1. **离线交互式看板（零依赖、全平台可用）**：每次运行 `scan_ts_graph.mjs` 会自动生成 `.agents/wiki/_generated/graph-viewer.html`（支持 L1 三栏模块拓扑与循环依赖标红、L2 单文件上下游爆炸半径追踪、L3 组件变体画廊与实时搜索）。生成完成后直接向用户提供可点击的本地 `file://` 路径链接，浏览器打开即看。
+2. **对话内即时交互渲染（`generative_ui` — 仅 Antigravity App 可用）**：
+   - 在 **Antigravity App** 中，当用户要求在对话内可视化依赖图/组件关系时，读取 `.agents/wiki/_generated/graph.json`，激活内置 `generative_ui` 技能即时渲染，并附上 `graph-viewer.html` 离线版链接；
+   - **CLI / 不可用降级**：在 `agy` CLI 或未挂载 `generative_ui` 的环境中，**不要尝试调用 `generative_ui`**，直接提供 `.agents/wiki/_generated/graph-viewer.html` 的本地可点击路径，并视需要内联输出 `MODULE_GRAPH.md` 的精简 Mermaid 摘要。
 
-## 检索与影响面分析技巧（供日常查询使用）
+## 跨平台检索与影响面分析技巧（Windows / macOS / Linux 通用）
 
-- **查可复用组件或变体**：直接读 `.agents/wiki/_generated/COMPONENT_INDEX.md` 或 `grep -i 'Modal\|Dialog' .agents/wiki/_generated/COMPONENT_INDEX.md`。
-- **查改某文件会影响谁（Blast Radius）**：
+- **查可复用组件或变体**：优先直接使用 Agent 内置文件搜索/读取工具查阅 `.agents/wiki/_generated/COMPONENT_INDEX.md`（无需依赖平台专属 Shell 命令）。
+- **查改某文件会影响谁（Blast Radius）**：跨平台统一使用内置读文件工具或 Node.js 单行命令（在 Windows PowerShell / macOS / Linux 行为完全一致）：
   ```bash
-  jq -r '.importedBy["src/components/Button.tsx"][]?' .agents/wiki/_generated/graph.json
+  node -e "const g = JSON.parse(require('fs').readFileSync('.agents/wiki/_generated/graph.json','utf8')); console.log((g.importedBy['src/components/Button.tsx'] || []).join('\n'));"
   ```
+  *(Unix/macOS 且装有 `jq` 时亦可使用 `jq -r '.importedBy["src/components/Button.tsx"][]?' .agents/wiki/_generated/graph.json`。)*

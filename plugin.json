@@ -6,7 +6,7 @@
     "name": "MICAHFANG",
     "url": "https://github.com/MICAHFANG"
   },
-  "description": "End-to-end TypeScript engineering methodology plugin for Google Antigravity: Grill-Me spec interviews, zero-token TS AST component variant & dependency graphs, PGSQL/Drizzle/Hono/Redis/Next.js best practices, and cross-family Swarm execution (Gemini 4 coders + Claude 5.5 adversarial review).",
+  "description": "TypeScript-scoped engineering methodology plugin for Google Antigravity: interactive spec interviews (grill-spec), TS AST component variant & dependency graphs (ts-repo-wiki), optional PGSQL/Drizzle/Hono/Redis/Next.js playbooks, and opt-in cross-model Swarm delivery & adversarial review (Claude 5.5, Gemini 4 Carbon, or local Coding CLI).",
   "logo": "assets/logo.svg",
   "repository": {
     "type": "git",
