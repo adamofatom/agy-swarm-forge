@@ -521,10 +521,12 @@ function tryCandidateBase(candidateBase, allFilesSet) {
 export function createImportResolver(targetRoot, allFilesSet, tsInstance = null) {
   // Package config loaders can expand symlinks and Windows 8.3 names. Git and
   // the file index use the caller's spelling of the repository root instead.
-  const physicalRoot = fs.realpathSync.native(targetRoot);
+  // TypeScript uses native realpath, whereas require.resolve can retain 8.3 names.
+  const alternateRoots = new Set([fs.realpathSync.native(targetRoot), fs.realpathSync(targetRoot)]);
+  alternateRoots.delete(targetRoot);
   function resolveMappedFile(base, spec) {
     const candidate = path.resolve(base, spec);
-    if (physicalRoot !== targetRoot) {
+    for (const physicalRoot of alternateRoots) {
       const rel = path.relative(physicalRoot, candidate);
       if (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)) {
         return tryCandidateBase(path.resolve(targetRoot, rel), allFilesSet);
